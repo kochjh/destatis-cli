@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# nur die grossen API-PDFs ignorieren — docs/DECISIONS.md gehoert ins Repo
+docs/*.pdf
+# destatis-cli: gefetchte Daten & regenerierbare Spike-Extrakte
+genesis-data/
+spike/raw/extracted/
