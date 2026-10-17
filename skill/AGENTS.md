@@ -34,12 +34,24 @@ schema: `region_code/region_label`, `time_start` (date) / `freq` (A/Q/M/H) /
 - `_TOTAL` sentinel rows are totals — but not every dimension has one; check
   `unique()` first, then either filter to `_TOTAL` or exclude it (never mix).
 - Without `--startyear` you get only the latest time slice; set it for history.
-- Joins: `region_code` + `time_start` (same freq) or `year` (annual ↔
-  Stichtag). Check AGS length (2=Land, 5=Kreis, 8=Gemeinde) matches, validate
-  1:1 cardinality, report unmatched keys — no silent inner joins.
-- Deflating: CPI = table `61111-0001`; check coverage, label "real, base
-  year X". Known trap: `61111-0002` has duplicate-key change rates → fetch
-  fails loud; use the index level.
+- **Combining: use the guided helpers, never raw-polars joins.**
+  `destatis join a.parquet b.parquet` (joins on `region_code` + `year`/
+  `time_start`; keep a shared dimension in the key with `--on DIM`;
+  disambiguate with `--left-measure/-unit/-filter DIM=CODE` or
+  `--left-agg sum` (partial sums flagged "partial"), name columns with
+  `--left-name`; fails loud on freq/AGS-level mismatch, unmatched keys,
+  duplicate keys; warns on Gebietsstand suspicion; `--allow-*` overrides land
+  in provenance).
+  `destatis deflate nominal.parquet vpi.parquet --base-year X` (CPI =
+  `61111-0001` annual, `61111-0002` monthly with `--deflator-unit
+  '2020=100'`; refuses dimensionless targets; report as "real, Basisjahr X").
+  `destatis index series.parquet --base-year X` (per-series base = 100;
+  base year must be complete).
+  All three print JSON summaries and write Parquet with chained provenance;
+  helper inputs must be fetch artifacts (combine outputs → continue in polars).
+  Known trap: `61111-0002` has duplicate-key change rates → fetch fails loud;
+  recover with `fetch --keep-duplicates`, then `--deflator-unit '2020=100'`
+  (helpers re-check cardinality).
 - Every reported number must come from executed code or a fetch summary.
   Cite table code + retrieved_at. Attribution duty (dl-de/by-2-0):
   "© Statistisches Bundesamt (Destatis)".

@@ -41,6 +41,10 @@ destatis fetch 43312-0001 --startyear 2018   # 3. data → ./genesis-data/*.parq
   numbers often mean finer regional depth (Bundesländer/Kreise variants).
 - `find` only understands German terms ("stromerzeugung", not "power
   generation"). The catalog is bilingual — prefer it for orientation.
+- By default, `find` searches tables, statistics, variables and cubes with
+  four sequential requests. GENESIS `category=all` can miss full-text hits;
+  the CLI queries each category explicitly. Use `--category tables` (or
+  `statistics`, `variables`, `cubes`) to make just one request.
 - **Always check `metadata` before a big fetch** — it shows dimensions and
   value counts, so you can predict result size and pick sensible year ranges.
 
@@ -78,30 +82,65 @@ Semantics you must respect:
   Slices are recorded in provenance and change the deterministic output path.
 - `--language en` gives English labels (numbers are handled either way).
 
-## Combining tables (the dangerous part — be rigorous)
+## Combining tables — ALWAYS use the guided helpers
 
-Join on `region_code` + time. Rules until guided helpers land:
+The three dangerous operations are CLI subcommands with guardrails baked in.
+**Never hand-write a regional join, deflation, or indexing in raw polars** —
+the helpers fail loud on the known traps and record everything in provenance.
+Free analysis (filtering, aggregation, ratios, charts) stays in polars/duckdb.
 
-1. **Time key by freq:** same freq → join on `time_start`. Annual ↔ Stichtag
-   (e.g. population at Dec 31) → join on `year`. NEVER join across different
-   freqs without explicit aggregation first.
-2. **Region granularity:** AGS length must match on both sides (2 vs 5 vs 8).
-   Check `region_code` sets before joining; report unmatched keys instead of
-   silently inner-joining them away. If the key sets differ, suspect
-   different Gebietsstände (district reforms) and say so.
-3. **Cardinality:** validate the join is 1:1 on the full key (region, time,
-   dims, measure). Unexpected fan-out = wrong join.
-4. **Deflating (real vs nominal):** deflator = CPI `61111-0001` (annual).
-   Check the deflator covers the full target period; label results
-   "real, base year X". Never deflate something that is already an index or
-   a percentage.
-5. **Indexing (base year = 100):** base year must exist in the series with a
-   non-null value; index each series within its own group.
+```bash
+destatis join left.parquet right.parquet --out joined.parquet
+destatis deflate nominal.parquet vpi.parquet --base-year 2020 --out real.parquet
+destatis index series.parquet --base-year 2015 --out indexed.parquet
+```
+
+All three print a JSON summary (like `fetch`) and write Parquet with the full
+provenance chain (inputs' provenance travels along) in the file metadata.
+Helper inputs must be `fetch` artifacts; combine outputs are final — continue
+in polars, they are rejected as helper inputs.
+
+**`join`** — joins on `region_code` + time (`year` for annual/Stichtag,
+`time_start` otherwise). Each side must reduce to ONE unambiguous value per
+key; the helper guides you there:
+- multiple measures → `--left-measure CODE`; a measure with several units
+  (CPI `PREIS1` has `%` and `2020=100`) → `--left-unit '2020=100'`.
+- a dimension both tables share (e.g. energy source) → `--on DIM` keeps it as
+  an additional join key and output column instead of filtering it away.
+- leftover dimensions → `--left-filter DIM=CODE[,CODE…]` (repeatable) to pick
+  attributes, or `--left-agg sum` to sum over the rest (only if additive!).
+  Partial sums (some cells missing/confidential) come back with
+  `flag="partial"`, all-missing groups stay null with `flag="missing"`.
+  Everything is recorded in provenance. (Same options with `--right-*`.)
+- value columns are named by measure code; override with
+  `--left-name/--right-name`.
+- Fails loud on: freq mismatch, AGS-level mismatch (2=Land, 5=Kreis,
+  8=Gemeinde), unmatched left keys (lists them), duplicate keys. Warns on
+  differing region-code sets (Gebietsstand / district-reform suspicion).
+  Overrides `--allow-partial` / `--allow-level-mismatch` are possible but land
+  visibly in provenance — use only deliberately, and say so in your report.
+
+**`deflate`** — `real_value = value · D(base)/D(t)`. Deflator = CPI
+`61111-0001` (annual) or `61111-0002` (monthly; needs
+`--deflator-unit '2020=100'`). Refuses dimensionless targets (index/%/share),
+fails loud on deflator gaps or missing base year. Report results as
+"real, Basisjahr X" (the summary's `real_label`).
+
+**`index`** — adds `index_value` (base year = 100), computed per series
+(region × remaining dimensions), never across groups; sub-annual series are
+based on the base-year mean (all periods of the base year must be present).
+Fails loud if the base year is missing, incomplete, null, or 0 for any series
+(list included) — pick a fully covered base year, or narrow to the series you
+want with `--filter` (an include-list; to drop a few bad series, pre-filter
+in polars).
 
 Known trap: `61111-0002` (monthly CPI) contains month-over-month AND
 year-over-year change rates with identical keys — `fetch` fails loud on this
-(exit 1, duplicate_key). Use the index level or `--keep-duplicates` only if
-you handle the ambiguity explicitly.
+(exit 1, duplicate_key). Recovery: `fetch 61111-0002 --keep-duplicates`, then
+select the duplicate-free index level in the helpers via
+`--deflator-unit '2020=100'` (or `--left-unit`/`--right-unit`); the helpers
+re-check cardinality, so the ambiguous change-rate rows can never slip into
+a result.
 
 ## Reporting rules (non-negotiable)
 
@@ -132,36 +171,33 @@ destatis fetch 12411-0013 --startyear 2023 --out pop.parquet   # population by B
 ```
 
 ```python
+# 1. Inspect attribute codes BEFORE filtering — never guess:
 import polars as pl
 permits = pl.read_parquet("permits.parquet")  # dims: BAUGB7, ENRVW1, ENRAT1 (see metadata)
-pop_raw = pl.read_parquet("pop.parquet")      # dims: GES, ALT103
-
-# 1. Inspect attribute codes BEFORE filtering — never guess:
 print(permits.select("ENRAT1", "ENRAT1_label").unique().sort("ENRAT1"))
 print(permits.select("ENRVW1", "ENRVW1_label").unique())
 # Findings: heat pumps = ENR-GEOTH + ENR-UMWTH; ENRVW1 has NO _TOTAL
-# (pick ENR-HZG-PRM = primary heating); BAUGB7 has NO _TOTAL (aggregate);
+# (pick ENR-HZG-PRM = primary heating); BAUGB7 has NO _TOTAL (sum over it);
 # pop: GES and ALT103 both HAVE _TOTAL (filter to them).
+```
 
-# 2. Population per BL and year:
-pop = pop_raw.filter(
-    pl.col("GES") == "_TOTAL", pl.col("ALT103") == "_TOTAL"
-).select("region_code", "year", pl.col("value").alias("population"))
+```bash
+# 2. Guided join (annual permits ↔ Stichtag population joins on `year`):
+destatis join permits.parquet pop.parquet \
+  --left-filter 'ENRAT1=ENR-GEOTH,ENR-UMWTH' --left-filter 'ENRVW1=ENR-HZG-PRM' \
+  --left-agg sum --left-name hp_permits \
+  --right-filter 'GES=_TOTAL' --right-filter 'ALT103=_TOTAL' --right-name population \
+  --out hp_join.parquet
+# Summary: coverage_pct 100.0, join_key [region_code, year]. A warning that
+# some right keys (population 2025) have no permits counterpart is expected.
+```
 
-# 3. Heat-pump permits, summed over building types:
-hp = permits.filter(
-    pl.col("ENRAT1").is_in(["ENR-GEOTH", "ENR-UMWTH"]),
-    pl.col("ENRVW1") == "ENR-HZG-PRM",
+```python
+# 3. Free analysis on the joined file:
+import polars as pl
+result = pl.read_parquet("hp_join.parquet").with_columns(
+    (pl.col("hp_permits") / pl.col("population") * 100_000).alias("per_100k")
 )
-
-# 4. Join on region + year, validate the key match:
-joined = (
-    hp.group_by("region_code", "region_label", "year")
-    .agg(pl.col("value").sum().alias("hp_permits"))
-    .join(pop, on=["region_code", "year"], how="left", validate="1:1")
-)
-assert joined.get_column("population").null_count() == 0, "unmatched region/year keys!"
-result = joined.with_columns((pl.col("hp_permits") / pl.col("population") * 100_000).alias("per_100k"))
 ```
 
 Report `per_100k` with source: "31111-0104 & 12411-0013, © Statistisches

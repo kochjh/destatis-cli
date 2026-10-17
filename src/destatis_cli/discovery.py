@@ -8,8 +8,16 @@ braucht Registrierung.
 
 from __future__ import annotations
 
-from destatis_cli.client import LICENSE, GenesisClient
+from destatis_cli.client import LICENSE, GenesisClient, GenesisError
 from destatis_cli.client import clean_text as _clean
+
+
+_FIND_CATEGORIES = {
+    "tables": "Tables",
+    "statistics": "Statistics",
+    "variables": "Variables",
+    "cubes": "Cubes",
+}
 
 
 def _normalize_items(items: list[dict] | None) -> list[dict]:
@@ -31,20 +39,34 @@ def find_objects(
     pagelength: int = 20,
     language: str = "de",
 ) -> dict:
-    """``find/find`` normalisiert: {tables, statistics, variables, cubes}."""
-    payload = client.request_json(
-        "find", "find", term=term, category=category, pagelength=pagelength, language=language
-    )
+    """``find/find`` normalisiert: {tables, statistics, variables, cubes}.
 
-    return {
+    ``all`` fragt die vier Kategorien sequenziell ab: GENESIS liefert bei
+    ``category=all`` für Klartext teils keine Treffer, obwohl die einzelnen
+    Kategorien Treffer haben (live verifiziert 2026-10-17). Keine parallelen
+    Requests: das Portal begrenzt die Parallelität pro Account.
+    """
+    if category != "all" and category not in _FIND_CATEGORIES:
+        raise GenesisError(
+            f"Unbekannte Suchkategorie {category!r}.",
+            hint=f"Erlaubt: all, {', '.join(_FIND_CATEGORIES)}.",
+        )
+
+    result = {
         "term": term,
-        "tables": _normalize_items(payload.get("Tables")),
-        "statistics": _normalize_items(payload.get("Statistics")),
-        "variables": _normalize_items(payload.get("Variables")),
-        "cubes": _normalize_items(payload.get("Cubes")),
+        **{name: [] for name in _FIND_CATEGORIES},
         "license": LICENSE,
-        "copyright": payload.get("Copyright"),
+        "copyright": None,
     }
+    categories = _FIND_CATEGORIES if category == "all" else (category,)
+    for name in categories:
+        payload = client.request_json(
+            "find", "find", term=term, category=name, pagelength=pagelength, language=language
+        )
+        result[name] = _normalize_items(payload.get(_FIND_CATEGORIES[name]))
+        if payload.get("Copyright"):
+            result["copyright"] = payload["Copyright"]
+    return result
 
 
 def list_tables(

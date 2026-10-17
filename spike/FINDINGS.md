@@ -156,6 +156,19 @@ Datenbestand-Rebuild (z. B. Einspielen neuer Zeitscheiben). **Konsequenz:**
 | `probe_job_threshold_code98.json` | Job-Schwelle (Envelope-Fehler 98) |
 | `extracted/*.csv` | entpackte Flat-CSVs |
 
+## 10a. `find category=all` verliert Volltexttreffer (2026-10-17)
+
+Die offizielle [Webservice-Dokumentation, §2.3.1](https://genesis.destatis.de/datenbank/online/docs/GENESIS-Webservices_Introduction.pdf)
+führt `all` als gültigen Default. Live liefert `term=stromerzeugung` damit
+jedoch leere Listen (Status 0, bei `pagelength=20` und `100`). Die gezielten
+Kategorien liefern dagegen 9 Tabellen, 4 Statistiken und 4 Merkmale.
+Eine Codesuche nach `43312` funktioniert auch mit `all`.
+
+Die CLI fragt für `--category all` deshalb die vier unterstützten Kategorien
+sequenziell ab und kombiniert die Listen. Eine explizite Einzelkategorie
+bleibt ein Request. Fehler einer Teilabfrage werden weitergegeben, damit
+ein unvollständiges Ergebnis nicht als vollständige Suche ausgegeben wird.
+
 ## 11. Offene Punkte (nicht mehr Spike-blocking → M1-Backlog)
 
 - [ ] Job-Pfad zu Ende: `job=true` → poll `catalogue/jobs` → `data/resultfile`

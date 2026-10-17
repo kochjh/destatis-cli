@@ -38,6 +38,20 @@ class OutputFormat(str, Enum):
 DEFAULT_OUTPUT_DIR = Path("genesis-data")
 PREVIEW_ROWS_DEFAULT = 8
 
+#: Parquet-KV-Metadata-Schlüssel der Provenance (§6.4) — auch combine.py
+#: liest/schreibt darüber; nie unabgestimmt umbenennen (alte Dateien!).
+PROVENANCE_KEY = "destatis_cli_provenance"
+
+
+def params_digest(params: dict) -> str:
+    """Deterministischer 8-Hex-Hash für Default-Dateinamen (§6.6)."""
+    return hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest()[:8]
+
+
+def write_parquet_with_provenance(df: pl.DataFrame, path: Path, provenance: dict) -> None:
+    """Parquet + Provenance als KV-Metadata (klebt an der Datei, übersteht Kopien)."""
+    df.write_parquet(path, metadata={PROVENANCE_KEY: json.dumps(provenance, default=str)})
+
 
 @dataclass(frozen=True)
 class FetchResult:
@@ -145,16 +159,12 @@ def _table_info(
 
 
 def _default_path(source_name: str, name: str, query: dict, output_format: OutputFormat) -> Path:
-    digest = hashlib.sha256(
-        json.dumps(query, sort_keys=True, default=str).encode()
-    ).hexdigest()[:8]
-    return DEFAULT_OUTPUT_DIR / f"{source_name}_{name}_{digest}.{output_format.value}"
+    return DEFAULT_OUTPUT_DIR / f"{source_name}_{name}_{params_digest(query)}.{output_format.value}"
 
 
 def _write(df: pl.DataFrame, path: Path, output_format: OutputFormat, provenance: dict) -> None:
     if output_format is OutputFormat.parquet:
-        # Provenance klebt als KV-Metadata an der Datei (übersteht Joins/Kopien)
-        df.write_parquet(path, metadata={"destatis_cli_provenance": json.dumps(provenance)})
+        write_parquet_with_provenance(df, path, provenance)
     elif output_format is OutputFormat.csv:
         df.write_csv(path)
     elif output_format is OutputFormat.ndjson:
