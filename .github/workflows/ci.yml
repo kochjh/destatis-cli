@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lockfile:
+    name: Lockfile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.13.1'
+          python-version: '3.11'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          cache-suffix: lockfile
+      - name: Validate lockfile against project configuration
+        run: uv lock --check
+
+  tests:
+    name: Tests (Python ${{ matrix.python-version }}, ${{ matrix.dependencies }})
+    needs: lockfile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.14']
+        dependencies: [locked, latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.13.1'
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          cache-suffix: tests-${{ matrix.dependencies }}
+      - name: Install locked dependencies
+        if: ${{ matrix.dependencies == 'locked' }}
+        run: uv sync --frozen --dev
+      - name: Run tests with locked dependencies
+        if: ${{ matrix.dependencies == 'locked' }}
+        run: uv run --frozen --no-sync pytest -q
+      - name: Run tests with latest compatible dependencies without using the project lockfile
+        if: ${{ matrix.dependencies == 'latest' }}
+        run: uv run --isolated --no-project --resolution highest --upgrade --with . --with 'pytest>=8.0' python -m pytest -q
+
+  package:
+    name: Package (${{ matrix.dependencies }})
+    needs: lockfile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: [locked, latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.13.1'
+          python-version: '3.11'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          cache-suffix: package-${{ matrix.dependencies }}
+      # uv builds the wheel from the sdist, checking both distribution formats.
+      - name: Build distributions
+        run: uv build --out-dir "$RUNNER_TEMP/dist"
+      - name: Create a fresh environment
+        run: uv venv "$RUNNER_TEMP/wheel-venv"
+      - name: Install the wheel with locked runtime dependencies
+        if: ${{ matrix.dependencies == 'locked' }}
+        run: |
+          uv export --frozen --no-dev --no-emit-project --output-file "$RUNNER_TEMP/requirements.txt" --quiet
+          uv pip sync --python "$RUNNER_TEMP/wheel-venv/bin/python" "$RUNNER_TEMP/requirements.txt"
+          uv pip install --no-deps --python "$RUNNER_TEMP/wheel-venv/bin/python" "$RUNNER_TEMP/dist/"*.whl
+      - name: Install the wheel with latest compatible runtime dependencies
+        if: ${{ matrix.dependencies == 'latest' }}
+        run: uv pip install --resolution highest --upgrade --python "$RUNNER_TEMP/wheel-venv/bin/python" "$RUNNER_TEMP/dist/"*.whl
+      - name: Smoke test the installed wheel outside the checkout
+        run: '"$RUNNER_TEMP/wheel-venv/bin/python" -I scripts/smoke_test.py'
+
+  ci:
+    name: CI
+    if: ${{ always() }}
+    needs: [lockfile, tests, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    env:
+      LOCKFILE_RESULT: ${{ needs.lockfile.result }}
+      TEST_RESULT: ${{ needs.tests.result }}
+      PACKAGE_RESULT: ${{ needs.package.result }}
+    steps:
+      - name: Require all checks to pass
+        run: |
+          test "$LOCKFILE_RESULT" = success
+          test "$TEST_RESULT" = success
+          test "$PACKAGE_RESULT" = success
