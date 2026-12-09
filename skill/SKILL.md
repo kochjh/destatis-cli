@@ -18,11 +18,15 @@ the Parquet files (polars/duckdb) — never by pasting bulk data into context.**
 
 ## Setup / auth
 
-- `catalog` and `find` work without an account. Everything else needs a free
-  destatis account: register at https://www-genesis.destatis.de, create an
-  API token in the profile, export it as `GENESIS_TOKEN` (or set
-  `GENESIS_USERNAME`/`GENESIS_PASSWORD`); a `.env` file in the working
-  directory is read too (real environment variables take precedence).
+- No account needed: `catalog` and `version` (offline), `find` (live API),
+  and the local helpers `join`, `deflate`, `index` on existing fetch files.
+  If the user already supplied Parquet files from `destatis fetch`, work on
+  those — do not ask for credentials.
+- Account needed: `tables`, `metadata`, `fetch`. Register for free at
+  https://genesis.destatis.de, create an API token in the profile, export it
+  as `GENESIS_TOKEN` (or set `GENESIS_USERNAME`/`GENESIS_PASSWORD`); a `.env`
+  file in the working directory is read too (real environment variables take
+  precedence).
 - Missing/invalid credentials → exit code 4 with a JSON error on stderr.
   Tell the user to register — do not retry.
 
@@ -69,9 +73,16 @@ Semantics you must respect:
   `...` (not yet available), `.` (unknown/confidential), `/` (unreliable),
   `x` (blocked). Never impute 0; report flagged cells as missing with reason.
 - Totals carry the sentinel code `_TOTAL` (label "Insgesamt"). **Not every
-  dimension has one** — check `df["<DIM>"].unique()` first. If `_TOTAL`
-  exists, filter to it OR exclude it; mixing both double-counts. If it does
-  not exist, aggregate yourself.
+  dimension has one** — check `df.select("<DIM>", "<DIM>_label").unique()`
+  first. If `_TOTAL` exists, filter to it OR exclude it; mixing both
+  double-counts.
+- **No `_TOTAL` does NOT mean the categories are additive.** Many dimensions
+  are hierarchies: parent categories sit next to their children with no
+  sentinel (e.g. building type `BAUGB7`: `GBD-W` "Wohngebäude" next to
+  `GBD-W-WO1` "Wohngebäude mit 1 Wohnung", …). Read the code-label pairs,
+  pick ONE disjoint scope (usually the parent, e.g. `GBD-W`), and sum only
+  categories that do not overlap. The helpers check keys and coverage, not
+  meaning — they cannot detect this double-count for you.
 - **Without `--startyear` you only get the latest time slice** (monthly
   tables: current year, future months flagged `...`). For history always set
   `--startyear`.
@@ -80,6 +91,12 @@ Semantics you must respect:
   (regions, `*` wildcard), `--classify VAR=KEY` (repeatable, max 5, e.g.
   `--classify ENRG07=ENR-SOLAR`), `--timeslices N` (latest N periods only).
   Slices are recorded in provenance and change the deterministic output path.
+  `_TOTAL` is the CLI's own sentinel, not an API key — `fetch` rejects it in
+  `--classify`/`--regionalkey`. Fetch unfiltered and select totals locally
+  (helpers: `--left-filter DIM=_TOTAL`, `--filter DIM=_TOTAL`). A
+  `--classify` result still contains the `_TOTAL` row of that dimension next
+  to the selected codes — filter before summing. If the server returns other
+  codes outside the selection, the summary carries a `warnings` entry.
 - `--language en` gives English labels (numbers are handled either way).
 
 ## Combining tables — ALWAYS use the guided helpers
@@ -162,43 +179,55 @@ a result.
 | 6 | job_pending | table too big for sync fetch → narrow `--startyear`/`--endyear`, or slice with `--regionalkey`/`--classify`/`--timeslices` (multi-dim Länder tables often allow only 1–2 years per fetch; fetch year-wise and concat) |
 | 1 | api_error "kein Datenquader" | can be TRANSIENT (data being reloaded server-side) even though `metadata` works — retry later, don't conclude the table is gone |
 
-## Worked example: heating transition per capita by Bundesland (verified)
+## Worked example: heat pumps in permitted new residential buildings by Bundesland (verified)
 
 ```bash
 # The BL permits table exceeds the sync limit beyond ~2 years — fetch narrow:
-destatis fetch 31111-0104 --startyear 2023 --endyear 2024 --out permits.parquet
-destatis fetch 12411-0013 --startyear 2023 --out pop.parquet   # population by BL/sex/age
+destatis fetch 31111-0104 --startyear 2024 --endyear 2025 --out permits.parquet
+destatis fetch 12411-0013 --startyear 2024 --out pop.parquet   # population by BL/sex/age
 ```
 
 ```python
-# 1. Inspect attribute codes BEFORE filtering — never guess:
+# 1. Inspect code-label pairs BEFORE filtering or summing — never guess:
 import polars as pl
 permits = pl.read_parquet("permits.parquet")  # dims: BAUGB7, ENRVW1, ENRAT1 (see metadata)
-print(permits.select("ENRAT1", "ENRAT1_label").unique().sort("ENRAT1"))
-print(permits.select("ENRVW1", "ENRVW1_label").unique())
-# Findings: heat pumps = ENR-GEOTH + ENR-UMWTH; ENRVW1 has NO _TOTAL
-# (pick ENR-HZG-PRM = primary heating); BAUGB7 has NO _TOTAL (sum over it);
-# pop: GES and ALT103 both HAVE _TOTAL (filter to them).
+for dim in ["BAUGB7", "ENRVW1", "ENRAT1"]:
+    print(permits.select(dim, f"{dim}_label").unique().sort(dim))
+# Findings:
+# - BAUGB7 has NO _TOTAL but is a hierarchy: GBD-W (Wohngebäude) contains
+#   GBD-W-WO1/-WO2/-WO3UM/-ETW/-WH; GBD-NW (Nichtwohngebäude) contains its own
+#   subtypes. Summing over BAUGB7 would count buildings two or three times.
+#   Scope: residential buildings → filter to the parent GBD-W only.
+# - ENRVW1 has one code: ENR-HZG-PRM (primary heating energy).
+# - ENRAT1 categories are disjoint energy sources: heat pumps =
+#   ENR-GEOTH + ENR-UMWTH, which may be summed.
+# - pop: GES and ALT103 both HAVE _TOTAL (filter to them).
 ```
 
 ```bash
 # 2. Guided join (annual permits ↔ Stichtag population joins on `year`):
 destatis join permits.parquet pop.parquet \
-  --left-filter 'ENRAT1=ENR-GEOTH,ENR-UMWTH' --left-filter 'ENRVW1=ENR-HZG-PRM' \
+  --left-filter 'BAUGB7=GBD-W' --left-filter 'ENRVW1=ENR-HZG-PRM' \
+  --left-filter 'ENRAT1=ENR-GEOTH,ENR-UMWTH' \
   --left-agg sum --left-name hp_permits \
   --right-filter 'GES=_TOTAL' --right-filter 'ALT103=_TOTAL' --right-name population \
   --out hp_join.parquet
-# Summary: coverage_pct 100.0, join_key [region_code, year]. A warning that
-# some right keys (population 2025) have no permits counterpart is expected.
+# Summary: coverage_pct 100.0, join_key [region_code, year], null_counts 0.
+# Germany-wide: 44,394 (2024) and 51,595 (2025) residential buildings with a
+# heat pump as primary heating (data retrieved 2026-10-18).
 ```
 
 ```python
-# 3. Free analysis on the joined file:
+# 3. Free analysis on the joined file — check flags before reporting:
 import polars as pl
-result = pl.read_parquet("hp_join.parquet").with_columns(
+result = pl.read_parquet("hp_join.parquet")
+assert result["hp_permits_flag"].is_null().all()  # "partial" = some cells missing
+result = result.with_columns(
     (pl.col("hp_permits") / pl.col("population") * 100_000).alias("per_100k")
 )
 ```
 
-Report `per_100k` with source: "31111-0104 & 12411-0013, © Statistisches
-Bundesamt (Destatis), dl-de/by-2-0, retrieved <retrieved_at>".
+Report `per_100k` as "permitted new residential buildings with heat pumps per
+100,000 inhabitants" with source: "31111-0104 & 12411-0013, © Statistisches
+Bundesamt (Destatis), dl-de/by-2-0, retrieved <retrieved_at>". Permits are not
+installations or the building stock — say so.
