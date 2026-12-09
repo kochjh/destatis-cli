@@ -12,6 +12,7 @@ nicht den polars-Import bezahlen.
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 from dataclasses import dataclass
@@ -53,6 +54,63 @@ def write_parquet_with_provenance(df: pl.DataFrame, path: Path, provenance: dict
     df.write_parquet(path, metadata={PROVENANCE_KEY: json.dumps(provenance, default=str)})
 
 
+TOTAL_CODE = "_TOTAL"  # == ffcsv.TOTAL_CODE; hier dupliziert, um polars nicht beim Import zu laden
+
+
+def validate_slices(classify: dict[str, str], regionalkey: str | None) -> None:
+    """Clientseitige Slice-Prüfung. ``_TOTAL`` ist der synthetische Gesamt-Code
+    des Parsers (leerer Quell-Code), kein API-Schlüssel: die API ignoriert ihn
+    still und liefert alle Ausprägungen (Backlog IND-01)."""
+    if len(classify) > 5:
+        raise ValueError("classify: höchstens 5 Merkmals-Slices (API: classifyingvariable1..5)")
+    selections = [(f"--classify {var}", keys) for var, keys in classify.items()]
+    if regionalkey:
+        selections.append(("--regionalkey", regionalkey))
+    for option, keys in selections:
+        if TOTAL_CODE in _split_keys(keys):
+            raise ValueError(
+                f"{option}: {TOTAL_CODE} ist der CLI-interne Gesamt-Code und kein API-Schlüssel "
+                "(die API würde ihn ignorieren und alle Ausprägungen liefern). Ohne diese "
+                f"Auswahl abrufen und lokal auf {TOTAL_CODE} filtern, z. B. mit "
+                f"--left-filter/--filter VAR={TOTAL_CODE}."
+            )
+
+
+def _split_keys(keys: str) -> list[str]:
+    return [k.strip() for k in keys.split(",") if k.strip()]
+
+
+def _classify_scope_warnings(df: pl.DataFrame, classify: dict[str, str]) -> list[str]:
+    """Angeforderte vs. tatsächlich gelieferte Ausprägungen vergleichen: die API
+    ignoriert unbekannte Variablen/Schlüssel still, der Abruf sähe sonst wie ein
+    erfüllter Filter aus."""
+    warnings = []
+    for var, keys in sorted(classify.items()):
+        patterns = _split_keys(keys)
+        if var not in df.columns:
+            warnings.append(
+                f"--classify {var}={keys}: Merkmal {var} kommt im Ergebnis nicht vor — "
+                "Auswahl wurde nicht angewendet oder das Merkmal gehört nicht zur Tabelle "
+                "(Codes via `destatis metadata` prüfen)."
+            )
+            continue
+        returned = df.get_column(var).unique().drop_nulls().to_list()
+        # Die API liefert zur Auswahl stets die Gesamtzeile mit (live beobachtet,
+        # 43531-0001) — das ist kein Filterfehler; _TOTAL-Regeln gelten wie sonst.
+        unexpected = sorted(
+            code for code in returned
+            if code != TOTAL_CODE and not any(fnmatch.fnmatchcase(code, pattern) for pattern in patterns)
+        )
+        if unexpected:
+            shown = ", ".join(unexpected[:10]) + (" …" if len(unexpected) > 10 else "")
+            warnings.append(
+                f"--classify {var}={keys}: Ergebnis enthält {len(unexpected)} nicht angeforderte "
+                f"Ausprägung(en) ({shown}) — die Auswahl wurde nicht wie angefordert angewendet. "
+                f"Vor dem Weiterrechnen lokal auf die gewünschten {var}-Codes filtern."
+            )
+    return warnings
+
+
 @dataclass(frozen=True)
 class FetchResult:
     summary: dict
@@ -85,8 +143,7 @@ def fetch_table(
 
     output_format = OutputFormat(output_format)
     classify = classify or {}
-    if len(classify) > 5:
-        raise ValueError("classify: höchstens 5 Merkmals-Slices (API: classifyingvariable1..5)")
+    validate_slices(classify, regionalkey)
     if regionalkey and not regionalvariable:
         raise ValueError("regionalkey erfordert regionalvariable")
     # Slots deterministisch (alphabetisch) vergeben → stabiler Pfad-Hash
@@ -136,11 +193,17 @@ def fetch_table(
             "(in ffcsv indistinguishable measures)"
         ]
 
+    scope_warnings = _classify_scope_warnings(parsed.df, classify)
+    if scope_warnings:
+        provenance.setdefault("notes", []).extend(scope_warnings)
+
     output_file = out or _default_path(source_name, name, query, output_format)
     output_file.parent.mkdir(parents=True, exist_ok=True)
     _write(parsed.df, output_file, output_format, provenance)
 
     summary = _build_summary(parsed, title, provenance, output_file, preview)
+    if scope_warnings:
+        summary["warnings"] = scope_warnings
     return FetchResult(summary=summary, output_file=output_file)
 
 

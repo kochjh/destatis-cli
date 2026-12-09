@@ -23,7 +23,7 @@ from destatis_cli import __version__
 from destatis_cli.catalog import catalog_entries, catalog_overview
 from destatis_cli.client import DESTATIS_BASE_URL, GenesisClient, GenesisError
 from destatis_cli.discovery import find_objects, list_tables, table_metadata
-from destatis_cli.fetch import PREVIEW_ROWS_DEFAULT, OutputFormat, fetch_table
+from destatis_cli.fetch import PREVIEW_ROWS_DEFAULT, OutputFormat, fetch_table, validate_slices
 
 app = typer.Typer(help="agent-native CLI for German official statistics (GENESIS)")
 
@@ -133,6 +133,10 @@ def fetch(
     classify_map = _parse_classify(classify)
     if regionalkey and not regionalvariable:
         raise typer.BadParameter("--regionalkey erfordert --regionalvariable")
+    try:
+        validate_slices(classify_map, regionalkey)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
     client = GenesisClient.from_env(base_url=base_url)
     with _api_errors():

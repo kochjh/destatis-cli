@@ -217,6 +217,24 @@ def test_http_401_maps_to_auth_error():
         client.request("data", "tablefile", name="43312-0001")
 
 
+def test_requests_identify_the_tool():
+    import httpx
+
+    from destatis_cli import __version__
+    from destatis_cli.client import GenesisClient
+
+    seen = {}
+
+    def handler(req):
+        seen.update(req.headers)
+        return httpx.Response(200, content=b"PK fake")
+
+    client = GenesisClient()
+    client.__dict__["_http"] = httpx.Client(transport=httpx.MockTransport(handler))
+    client.request("data", "tablefile", name="43312-0001")
+    assert seen["user-agent"].startswith(f"destatis-cli/{__version__}")
+
+
 def test_from_env_reads_dotenv(tmp_path, monkeypatch):
     from destatis_cli.client import GenesisClient
 
@@ -313,3 +331,54 @@ def test_cli_classify_parsing(patch_client, tmp_path):
             cli.app, ["fetch", "43312-0001", "--out", str(tmp_path / "y.parquet"), *bad]
         )
         assert res.exit_code == 2, f"{bad} → {res.exit_code}, erwartet Usage-Fehler"
+
+
+def test_total_sentinel_rejected_in_slices():
+    # IND-01: _TOTAL ist CLI-intern; die API ignoriert ihn still und liefert alles
+    with pytest.raises(ValueError, match="_TOTAL"):
+        fetch_table(make_client(), "43312-0001", classify={"ENRG07": "_TOTAL"})
+    with pytest.raises(ValueError, match="_TOTAL"):
+        fetch_table(make_client(), "43312-0001", classify={"ENRG07": "ENR-SOLAR, _TOTAL"})
+    with pytest.raises(ValueError, match="_TOTAL"):
+        fetch_table(make_client(), "43312-0001", regionalvariable="DLAND", regionalkey="_TOTAL")
+
+
+def test_cli_total_sentinel_is_usage_error(patch_client, tmp_path):
+    from destatis_cli import cli
+
+    client = patch_client(make_client())
+    res = CliRunner().invoke(
+        cli.app,
+        ["fetch", "43312-0001", "--out", str(tmp_path / "x.parquet"), "--classify", "ENRG07=_TOTAL"],
+    )
+    assert res.exit_code == 2
+    assert client.requests == []
+
+
+def test_unapplied_classify_selection_warns(tmp_path):
+    # Fake-Client filtert nicht → liefert alle Energieträger wie eine API, die
+    # die Auswahl ignoriert hat; das darf nicht wie ein erfüllter Filter aussehen.
+    res = fetch_table(
+        make_client(), "43312-0001", out=tmp_path / "o.parquet", classify={"ENRG07": "ENR-SOLAR"}
+    )
+    warnings = res.summary["warnings"]
+    assert len(warnings) == 1 and "ENRG07" in warnings[0] and "nicht angeforderte" in warnings[0]
+    assert warnings[0] in res.summary["provenance"]["notes"]
+
+
+def test_applied_or_wildcard_classify_selection_has_no_warning(tmp_path):
+    from destatis_cli.fetch import _classify_scope_warnings
+
+    res = fetch_table(make_client(), "43312-0001", out=tmp_path / "o.parquet", classify={"ENRG07": "*"})
+    assert "warnings" not in res.summary
+    df = pl.DataFrame({"ENRG07": ["ENR-SOLAR", "ENR-WIND"]})
+    assert _classify_scope_warnings(df, {"ENRG07": "ENR-SOLAR, ENR-WIND"}) == []
+    assert _classify_scope_warnings(df, {"ENRG07": "ENR-S*,ENR-WIND"}) == []
+    # Gesamtzeile kommt von der API immer mit → keine Warnung
+    with_total = pl.DataFrame({"ENRG07": ["ENR-SOLAR", "_TOTAL"]})
+    assert _classify_scope_warnings(with_total, {"ENRG07": "ENR-SOLAR"}) == []
+
+
+def test_unknown_classify_variable_warns(tmp_path):
+    res = fetch_table(make_client(), "43312-0001", out=tmp_path / "o.parquet", classify={"NOPE01": "X"})
+    assert "NOPE01" in res.summary["warnings"][0]
