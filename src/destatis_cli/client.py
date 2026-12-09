@@ -25,7 +25,11 @@ from pathlib import Path
 
 import httpx
 
+from destatis_cli import __version__
+
 DESTATIS_BASE_URL = "https://genesis.destatis.de/genesisWS/rest/2020"
+
+USER_AGENT = f"destatis-cli/{__version__} (+https://github.com/kochjh/destatis-cli)"
 
 LICENSE = "dl-de/by-2-0 — © Statistisches Bundesamt (Destatis)"
 
@@ -115,6 +119,7 @@ class GenesisClient:
         data = {k: str(v) for k, v in params.items() if v is not None}
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": USER_AGENT,
             "username": self.username,
             "password": self.password,
         }

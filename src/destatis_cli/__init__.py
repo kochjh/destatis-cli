@@ -1,3 +1,3 @@
-"""agent-native CLI for German official statistics (GENESIS)."""
+"""Agent-native CLI for German official statistics (Destatis GENESIS-Online)."""
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"

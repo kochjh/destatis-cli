@@ -1,16 +1,39 @@
 [project]
 name = "destatis-cli"
-version = "0.0.1"
-description = "agent-native CLI for German official statistics (destatis / Regionalstatistik / Zensus)"
+dynamic = ["version"]
+description = "Agent-native CLI for German official statistics from Destatis GENESIS-Online (unofficial)"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jan-Hendrik Koch", email = "jan@kochj.com" }]
+keywords = ["destatis", "genesis", "statistics", "germany", "open-data", "cli", "agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Natural Language :: German",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
 dependencies = [
     # >=1.30: write_parquet(metadata=...) und read_parquet_metadata gibt es erst ab 1.30
     "polars>=1.30",
     "typer>=0.16",
     "httpx>=0.27",
 ]
+
+[project.urls]
+Homepage = "https://github.com/kochjh/destatis-cli"
+Source = "https://github.com/kochjh/destatis-cli"
+Issues = "https://github.com/kochjh/destatis-cli/issues"
 
 [project.scripts]
 destatis = "destatis_cli.cli:app"
@@ -27,6 +50,9 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 resolution = "lowest-direct"
+
+[tool.hatch.version]
+path = "src/destatis_cli/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/destatis_cli"]
