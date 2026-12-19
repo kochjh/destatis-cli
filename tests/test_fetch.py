@@ -361,7 +361,7 @@ def test_unapplied_classify_selection_warns(tmp_path):
     res = fetch_table(
         make_client(), "43312-0001", out=tmp_path / "o.parquet", classify={"ENRG07": "ENR-SOLAR"}
     )
-    warnings = res.summary["warnings"]
+    warnings = [w for w in res.summary["warnings"] if w.startswith("--classify")]
     assert len(warnings) == 1 and "ENRG07" in warnings[0] and "nicht angeforderte" in warnings[0]
     assert warnings[0] in res.summary["provenance"]["notes"]
 
@@ -370,7 +370,7 @@ def test_applied_or_wildcard_classify_selection_has_no_warning(tmp_path):
     from destatis_cli.fetch import _classify_scope_warnings
 
     res = fetch_table(make_client(), "43312-0001", out=tmp_path / "o.parquet", classify={"ENRG07": "*"})
-    assert "warnings" not in res.summary
+    assert not [w for w in res.summary.get("warnings", []) if w.startswith("--classify")]
     df = pl.DataFrame({"ENRG07": ["ENR-SOLAR", "ENR-WIND"]})
     assert _classify_scope_warnings(df, {"ENRG07": "ENR-SOLAR, ENR-WIND"}) == []
     assert _classify_scope_warnings(df, {"ENRG07": "ENR-S*,ENR-WIND"}) == []
@@ -382,3 +382,146 @@ def test_applied_or_wildcard_classify_selection_has_no_warning(tmp_path):
 def test_unknown_classify_variable_warns(tmp_path):
     res = fetch_table(make_client(), "43312-0001", out=tmp_path / "o.parquet", classify={"NOPE01": "X"})
     assert "NOPE01" in res.summary["warnings"][0]
+
+
+def _client_with(handler, delays=(0.0, 0.0)):
+    import httpx
+
+    from destatis_cli.client import GenesisClient
+
+    client = GenesisClient(retry_delays=delays)
+    client.__dict__["_http"] = httpx.Client(transport=httpx.MockTransport(handler))
+    return client
+
+
+def test_transient_http_status_is_retried_then_succeeds():
+    import httpx
+
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(404 if len(calls) < 3 else 200, content=b"PK ok")
+
+    assert _client_with(handler).request("data", "tablefile", name="x") == b"PK ok"
+    assert len(calls) == 3
+
+
+def test_persistent_portal_errors_become_transient_exit_7():
+    import httpx
+
+    from destatis_cli.client import TransientError
+
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500)
+
+    with pytest.raises(TransientError) as exc_info:
+        _client_with(handler).request("metadata", "table", name="x")
+    assert len(calls) == 3  # 1 + 2 Wiederholungen
+    assert exc_info.value.exit_code == 7
+    assert "kein Hinweis darauf, dass die Tabelle fehlt" in exc_info.value.hint
+
+
+def test_other_http_status_is_not_retried():
+    import httpx
+
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(400)
+
+    with pytest.raises(GenesisError) as exc_info:
+        _client_with(handler).request("data", "tablefile", name="x")
+    assert len(calls) == 1
+    assert exc_info.value.exit_code == 1
+
+
+def test_timeout_is_transient_without_retry():
+    import httpx
+
+    from destatis_cli.client import TransientError
+
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ReadTimeout("slow", request=req)
+
+    with pytest.raises(TransientError):
+        _client_with(handler).request("data", "tablefile", name="x")
+    assert len(calls) == 1
+
+
+def test_no_cube_status_is_transient():
+    from destatis_cli.client import TransientError
+
+    with pytest.raises(TransientError):
+        _raise_for_payload({"Status": {"Code": -1, "Content": "kein Datenquader"}})
+
+
+def test_fully_withheld_categories_are_warned():
+    from destatis_cli.fetch import _withheld_categories, _withheld_warnings
+
+    def _withheld_category_warnings(df, dims):
+        return _withheld_warnings(_withheld_categories(df, dims))
+
+    df = pl.DataFrame(
+        {
+            "LAND": ["_TOTAL", "FR", "DK", "DK", "NONE", "LATE"],
+            "value": [10.0, 4.0, None, None, None, None],
+            "flag": [None, None, ".", ".", "-", "..."],
+            "measure_code": ["M"] * 6,
+        }
+    )
+    warnings = _withheld_category_warnings(df, ["LAND"])
+    assert len(warnings) == 1
+    assert "DK" in warnings[0] and "NONE" not in warnings[0] and "LATE" not in warnings[0]
+    assert _withheld_category_warnings(df.filter(pl.col("LAND") != "DK"), ["LAND"]) == []
+
+
+def test_mostly_withheld_categories_are_warned_with_counts():
+    from destatis_cli.fetch import _withheld_categories
+
+    df = pl.DataFrame(
+        {
+            "SRC": ["LIGNITE"] * 4 + ["GAS"] * 10 + ["LIGNITE"],
+            "value": [None, None, None, 5.0] + [1.0] * 9 + [None] + [None],
+            "flag": [".", ".", ".", None] + [None] * 9 + ["."] + ["..."],
+            "measure_code": ["M"] * 15,
+        }
+    )
+    # "..." (folgt später) zählt nicht mit; GAS 1/10 geheim → unter der Schwelle
+    assert _withheld_categories(df, ["SRC"]) == [
+        {"dimension": "SRC", "code": "LIGNITE", "measure": "M", "withheld": 3, "rows": 4}
+    ]
+
+
+def _no_cube():
+    return json.dumps(
+        {"Status": {"Code": -1, "Content": "Für die Teiltabelle ...\nwurde kein Datenquader gefunden!"}}
+    ).encode()
+
+
+def test_no_cube_with_empty_time_range_is_unavailable(tmp_path):
+    from destatis_cli.client import UnavailableError
+
+    meta = json.dumps(
+        {"Status": {"Code": 0, "Content": "ok"}, "Object": {"Code": "61111-0001", "Time": {"From": "", "To": ""}}}
+    ).encode()
+    client = make_client({("data", "tablefile"): _no_cube(), ("metadata", "table"): meta})
+    with pytest.raises(UnavailableError) as exc_info:
+        fetch_table(client, "61111-0001", out=tmp_path / "o.parquet")
+    assert exc_info.value.exit_code == 7 and exc_info.value.kind == "unavailable"
+
+
+def test_no_cube_with_time_range_stays_transient(tmp_path):
+    from destatis_cli.client import TransientError, UnavailableError
+
+    client = make_client({("data", "tablefile"): _no_cube()})
+    with pytest.raises(TransientError) as exc_info:
+        fetch_table(client, "43312-0001", out=tmp_path / "o.parquet")
+    assert not isinstance(exc_info.value, UnavailableError)

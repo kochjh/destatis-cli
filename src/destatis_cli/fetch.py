@@ -21,7 +21,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from destatis_cli import __version__
-from destatis_cli.client import LICENSE, GenesisClient, GenesisError, clean_text
+from destatis_cli.client import (
+    LICENSE,
+    GenesisClient,
+    GenesisError,
+    TransientError,
+    UnavailableError,
+    clean_text,
+)
 
 if TYPE_CHECKING:
     import polars as pl
@@ -111,6 +118,57 @@ def _classify_scope_warnings(df: pl.DataFrame, classify: dict[str, str]) -> list
     return warnings
 
 
+#: Marker für geheim gehaltene/unbekannte Werte — anders als "-" (nichts
+#: vorhanden, = 0) und "..." (folgt später) fehlt hier echte Information.
+WITHHELD_FLAGS = (".", "/", "x")
+
+
+#: Ab diesem Anteil geheim gehaltener Perioden wird eine Ausprägung gemeldet.
+WITHHELD_SHARE_WARN = 0.25
+
+
+def _withheld_categories(df: pl.DataFrame, dims: list[str]) -> list[dict]:
+    """Ausprägung × Measure, deren Werte überwiegend geheim gehalten/unbekannt
+    sind: Summen über die Dimension ergeben dann nicht die Gesamtzeile — im
+    Summary sonst nur als anonymer null_count sichtbar (live: Rohbraunkohle in
+    43312-0001 fast durchgehend „.", die größte fossile Quelle)."""
+    import polars as pl
+
+    records: list[dict] = []
+    for dim in dims:
+        if df.get_column(dim).drop_nulls().n_unique() < 2:
+            continue  # nichts, worüber summiert würde
+        stats = (
+            df.filter(pl.col(dim).is_not_null() & (pl.col("flag").fill_null("") != "..."))
+            .group_by(dim, "measure_code")
+            .agg(
+                pl.len().alias("rows"),
+                pl.col("flag").is_in(WITHHELD_FLAGS).sum().alias("withheld"),
+            )
+            .filter((pl.col("withheld") > 0) & (pl.col("withheld") >= WITHHELD_SHARE_WARN * pl.col("rows")))
+            .sort(dim, "measure_code")
+        )
+        records += [
+            {"dimension": dim, "code": code, "measure": measure, "withheld": withheld, "rows": rows}
+            for code, measure, rows, withheld in stats.iter_rows()
+        ]
+    return records
+
+
+def _withheld_warnings(records: list[dict]) -> list[str]:
+    warnings = []
+    for dim in dict.fromkeys(r["dimension"] for r in records):
+        codes = list(dict.fromkeys(r["code"] for r in records if r["dimension"] == dim))
+        shown = ", ".join(codes[:12]) + (f" … (+{len(codes) - 12})" if len(codes) > 12 else "")
+        warnings.append(
+            f"{dim}: {len(codes)} Ausprägung(en) überwiegend geheim gehalten/unbekannt "
+            f"(flags {', '.join(WITHHELD_FLAGS)}): {shown} — Summen über {dim} sind dort "
+            f"unvollständig und ergeben nicht {TOTAL_CODE}; die Lücke ist ein echter Wert, "
+            "nicht 0. Details je Measure: summary.withheld."
+        )
+    return warnings
+
+
 @dataclass(frozen=True)
 class FetchResult:
     summary: dict
@@ -163,7 +221,18 @@ def fetch_table(
         **classify_params,
         "language": language,
     }
-    raw = client.request("data", "tablefile", **query)
+    try:
+        raw = client.request("data", "tablefile", **query)
+    except TransientError as exc:
+        if "Datenquader" in str(exc) and _has_no_time_coverage(client, name, area, language):
+            raise UnavailableError(
+                f"{name}: aktuell keine Daten abrufbar — metadata zeigt keinen Zeitraum "
+                f"(API: {str(exc).splitlines()[-1]})",
+                hint="Datenbestand wird überarbeitet; beobachtet über mehr als eine Stunde. Nicht im "
+                "Minutentakt wiederholen: Nutzer informieren, später erneut versuchen oder eine "
+                "Alternativtabelle suchen (catalog/find/tables).",
+            ) from exc
+        raise
     parsed = parse_ffcsv(
         raw, language=language, table_code=name, source_name=source_name, on_duplicate=on_duplicate
     )
@@ -193,18 +262,47 @@ def fetch_table(
             "(in ffcsv indistinguishable measures)"
         ]
 
-    scope_warnings = _classify_scope_warnings(parsed.df, classify)
-    if scope_warnings:
-        provenance.setdefault("notes", []).extend(scope_warnings)
+    for var, measures in parsed.ungrouped_measures.items():
+        provenance.setdefault("notes", []).append(
+            f"measures {', '.join(measures)} are not broken down by {var}: {var} is null in "
+            f"those rows (not {TOTAL_CODE}) — select them by measure_code (helpers: --*-measure), not with a {var} filter"
+        )
+
+    for levels in parsed.hierarchy_levels:
+        provenance.setdefault("notes", []).append(
+            f"{', '.join(levels)} are levels of ONE hierarchy: each row sets exactly one of them "
+            "(the others are null) — pick one level, never sum across levels"
+        )
+
+    warnings = _classify_scope_warnings(parsed.df, classify)
+    withheld = _withheld_categories(
+        parsed.df, [*(["region_code"] if parsed.region_variable else []), *parsed.dimension_codes]
+    )
+    warnings += _withheld_warnings(withheld)
+    if warnings:
+        provenance.setdefault("notes", []).extend(warnings)
 
     output_file = out or _default_path(source_name, name, query, output_format)
     output_file.parent.mkdir(parents=True, exist_ok=True)
     _write(parsed.df, output_file, output_format, provenance)
 
     summary = _build_summary(parsed, title, provenance, output_file, preview)
-    if scope_warnings:
-        summary["warnings"] = scope_warnings
+    if warnings:
+        summary["warnings"] = warnings
+    if withheld:
+        summary["withheld"] = withheld
     return FetchResult(summary=summary, output_file=output_file)
+
+
+def _has_no_time_coverage(client: GenesisClient, name: str, area: str, language: str) -> bool:
+    try:
+        payload = client.request_json("metadata", "table", name=name, area=area, language=language)
+    except GenesisError:
+        return False
+    # Nur ein explizit leerer Zeitraum zählt (live während der VPI-Revision:
+    # From/To = ""); fehlt der Block, ist das keine Aussage.
+    time = (payload.get("Object") or {}).get("Time")
+    return isinstance(time, dict) and "From" in time and not (time.get("From") or time.get("To"))
 
 
 def _table_info(
@@ -247,7 +345,7 @@ def _build_summary(
         {
             "code": code,
             "label": parsed.dimension_labels.get(code),
-            "values": df.get_column(code).n_unique(),
+            "values": df.get_column(code).drop_nulls().n_unique(),
         }
         for code in parsed.dimension_codes
     ]
@@ -286,6 +384,10 @@ def _build_summary(
     }
     if parsed.n_duplicate_key_rows:
         summary["duplicate_key_rows"] = parsed.n_duplicate_key_rows
+    if parsed.ungrouped_measures:
+        summary["ungrouped_measures"] = parsed.ungrouped_measures
+    if parsed.hierarchy_levels:
+        summary["hierarchy_levels"] = parsed.hierarchy_levels
     if preview > 0:  # negatives head() hieße „alles außer den letzten n" — nie gewollt
         summary["preview"] = json.loads(df.head(preview).write_json())
     return summary

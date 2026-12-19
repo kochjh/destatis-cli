@@ -21,7 +21,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -95,6 +95,10 @@ class ParsedTable:
     dimension_codes: tuple[str, ...]
     dimension_labels: dict[str, str]
     n_duplicate_key_rows: int
+    #: Dimension → Measures, die nicht nach ihr gegliedert sind (Spalte dort null)
+    ungrouped_measures: dict[str, list[str]] = field(default_factory=dict)
+    #: Merkmalsgruppen, die Ebenen EINER Hierarchie sind (je Zeile genau eine gesetzt)
+    hierarchy_levels: list[list[str]] = field(default_factory=list)
 
 
 def parse_ffcsv(
@@ -150,31 +154,44 @@ def parse_ffcsv(
     time_start, year, freq, time_label = _time_expressions(time_code, period_vars)
 
     region = next((v for v in variables if v[1] in REGION_VARIABLES), None)
+    hierarchy = _hierarchy_blocks(variables)
+    for v in [*period_vars, *([region] if region else [])]:
+        if v[0] in hierarchy:
+            raise FfcsvError(
+                f"ffcsv: {v[1]} teilt Block {v[0]} mit {hierarchy[v[0]]} — Form unbekannt, "
+                "bitte Tabelle als Fixture melden."
+            )
     dims = [v for v in variables if v is not region and v not in period_vars]
     _guard_unrecognized_dimensions(df, dims, region)
 
     value, flag = _value_expressions(language)
 
-    code_expr = lambda idx: (  # noqa: E731 — kurze lokale Helfer
-        pl.col(f"{idx}_variable_attribute_code")
-        .fill_null("")
-        .replace("", TOTAL_CODE)
+    code_expr = lambda idx, var: (  # noqa: E731 — kurze lokale Helfer
+        # Zeile gehört nicht zu diesem Merkmal (Block leer oder andere
+        # Hierarchie-Ebene) → null, nicht _TOTAL
+        pl.when(_has_variable(idx, var))
+        .then(pl.col(f"{idx}_variable_attribute_code").fill_null("").replace("", TOTAL_CODE))
+        .otherwise(pl.lit(None, dtype=pl.String))
     )
-    label_expr = lambda idx: pl.col(f"{idx}_variable_attribute_label")  # noqa: E731
+    label_expr = lambda idx, var: (  # noqa: E731
+        pl.when(_has_variable(idx, var))
+        .then(pl.col(f"{idx}_variable_attribute_label"))
+        .otherwise(pl.lit(None, dtype=pl.String))
+    )
 
     columns: list[pl.Expr] = [
         pl.lit(source_name).alias("source"),
         pl.lit(table_code, dtype=pl.String).alias("table_code"),
-        (code_expr(region[0]) if region else pl.lit(None, dtype=pl.String)).alias("region_code"),
-        (label_expr(region[0]) if region else pl.lit(None, dtype=pl.String)).alias("region_label"),
+        (code_expr(region[0], region[1]) if region else pl.lit(None, dtype=pl.String)).alias("region_code"),
+        (label_expr(region[0], region[1]) if region else pl.lit(None, dtype=pl.String)).alias("region_label"),
         time_start.alias("time_start"),
         pl.lit(freq).alias("freq"),
         year.alias("year"),
         time_label.alias("time_label"),
     ]
     for idx, var_code, _ in dims:
-        columns.append(code_expr(idx).alias(var_code))
-        columns.append(label_expr(idx).alias(f"{var_code}_label"))
+        columns.append(code_expr(idx, var_code).alias(var_code))
+        columns.append(label_expr(idx, var_code).alias(f"{var_code}_label"))
     columns += [
         pl.col("value_variable_code").alias("measure_code"),
         pl.col("value_variable_label").alias("measure_label"),
@@ -223,6 +240,14 @@ def parse_ffcsv(
             duplicates.sort(key).head(10),
         )
 
+    ungrouped_measures = {}
+    for idx, var_code, _ in [*dims, *([region] if region else [])]:
+        if idx in hierarchy:  # Ebenen-Spalten sind per Konstruktion teils null
+            continue
+        absent = df.filter(~_has_variable(idx, var_code)).get_column("value_variable_code")
+        if len(absent):
+            ungrouped_measures[var_code] = absent.unique().sort().to_list()
+
     return ParsedTable(
         df=out,
         table_code=table_code,
@@ -235,7 +260,13 @@ def parse_ffcsv(
         dimension_codes=tuple(v[1] for v in dims),
         dimension_labels={v[1]: v[2] for v in dims},
         n_duplicate_key_rows=duplicates.height,
+        ungrouped_measures=ungrouped_measures,
+        hierarchy_levels=list(hierarchy.values()),
     )
+
+
+def _has_variable(idx: int, var_code: str) -> pl.Expr:
+    return (pl.col(f"{idx}_variable_code") == var_code).fill_null(False)
 
 
 def _load_bytes(
@@ -280,7 +311,14 @@ def _single_value(df: pl.DataFrame, column: str) -> str:
 
 
 def _collect_variables(df: pl.DataFrame) -> list[tuple[int, str, str]]:
-    """Liefert (index, variable_code, variable_label) je Dimensionsblock."""
+    """Liefert (index, variable_code, variable_label) je Merkmal.
+
+    Ein Block kann mehrere Merkmale tragen: Hierarchie-Tabellen (61111-0004:
+    COICOP-Ebenen CC13A2…CC13A5) schreiben je Zeile das Merkmal ihrer Ebene in
+    denselben Block. Jedes Merkmal wird eine eigene Spalte, gefüllt nur in den
+    Zeilen seiner Ebene. Leere Blockzellen = Measure nicht nach dem Merkmal
+    gegliedert (85111-0004: Summen-Measures ohne WZ08U1).
+    """
     indices = sorted(int(m[1]) for c in df.columns if (m := _DIM_COL_RE.match(c)))
     if not indices:
         raise FfcsvError("ffcsv: keine *_variable_code-Spalten gefunden")
@@ -289,10 +327,32 @@ def _collect_variables(df: pl.DataFrame) -> list[tuple[int, str, str]]:
         for suffix in ("variable_label", "variable_attribute_code", "variable_attribute_label"):
             if f"{idx}_{suffix}" not in df.columns:
                 raise FfcsvError(f"ffcsv: Spalte {idx}_{suffix} fehlt")
-        variables.append(
-            (idx, _single_value(df, f"{idx}_variable_code"), _single_value(df, f"{idx}_variable_label"))
+        pairs = (
+            df.select(pl.col(f"{idx}_variable_code").alias("code"), pl.col(f"{idx}_variable_label").alias("label"))
+            .filter(pl.col("code").is_not_null() & (pl.col("code") != ""))
+            .unique(maintain_order=True)
+        )
+        if pairs.get_column("code").is_duplicated().any():
+            raise FfcsvError(
+                f"ffcsv: Merkmal in Block {idx} mit uneinheitlichen Labels: {pairs.head(5).rows()}"
+            )
+        if not pairs.height:
+            raise FfcsvError(f"ffcsv: Block {idx} enthält kein Merkmal")
+        variables += [(idx, code, label) for code, label in sorted(pairs.rows())]
+    codes = [v[1] for v in variables]
+    if repeated := sorted({c for c in codes if codes.count(c) > 1}):
+        raise FfcsvError(
+            f"ffcsv: Variable(n) {repeated} stehen in mehreren Merkmalsblöcken — Form unbekannt, "
+            "bitte Tabelle als Fixture melden."
         )
     return variables
+
+
+def _hierarchy_blocks(variables: list[tuple[int, str, str]]) -> dict[int, list[str]]:
+    by_block: dict[int, list[str]] = {}
+    for idx, code, _ in variables:
+        by_block.setdefault(idx, []).append(code)
+    return {idx: codes for idx, codes in by_block.items() if len(codes) > 1}
 
 
 def _guard_unrecognized_dimensions(
@@ -308,7 +368,7 @@ def _guard_unrecognized_dimensions(
     leer und SKILL-konforme Joins liefen auf einem Null-Key ins Leere.
     """
     for idx, var_code, _ in dims:
-        attrs = df.get_column(f"{idx}_variable_attribute_code")
+        attrs = df.filter(_has_variable(idx, var_code)).get_column(f"{idx}_variable_attribute_code")
         non_empty = attrs.filter(attrs.is_not_null() & (attrs != ""))
         if not len(non_empty):
             continue

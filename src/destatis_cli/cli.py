@@ -1,7 +1,8 @@
 """CLI-Surface. Contract (docs/DECISIONS.md §6):
 
 - stdout = maschinenlesbarer JSON-Summary (Daten liegen auf Disk), quiet by default.
-- Fehler = JSON auf stderr + Exit-Code: 3 not found, 4 auth, 5 limit, 6 job pending.
+- Fehler = JSON auf stderr + Exit-Code: 3 not found, 4 auth, 5 limit, 6 job pending,
+  7 transient (Portal-Störung, bereits wiederholt).
 
 Ein Error-Boundary (:func:`_api_errors`) setzt den Contract für alle Kommandos
 um; polars-lastige Module werden erst im ``fetch``-Body importiert, damit
@@ -165,7 +166,13 @@ def fetch(
                 hint="--keep-duplicates setzen, wenn die Duplikate bewusst akzeptiert werden.",
             )
         except FfcsvError as exc:
-            _fail("parse_error", str(exc), 1)
+            _fail(
+                "parse_error",
+                str(exc),
+                1,
+                hint="Unbekannte Tabellenform — CLI-Fehler, bitte mit Tabellencode melden: "
+                "https://github.com/kochjh/destatis-cli/issues",
+            )
 
     _emit(result.summary)
 

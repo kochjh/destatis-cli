@@ -33,7 +33,7 @@ the Parquet files (polars/duckdb) — never by pasting bulk data into context.**
 ## Workflow: finden → verstehen → abrufen
 
 ```bash
-destatis catalog --topic energie        # 1a. curated catalog (55 tables, DE+EN, offline)
+destatis catalog --topic energie        # 1a. curated catalog (59 tables, DE+EN, offline)
 destatis catalog --search "heat pump"
 destatis find fernwärme                 # 1b. full-text search — GERMAN terms only!
 destatis tables '43312*'                # 1c. all tables of a statistic + time coverage
@@ -44,13 +44,17 @@ destatis fetch 43312-0001 --startyear 2018   # 3. data → ./genesis-data/*.parq
 - Table codes: `12345-0001` = statistic `12345`, table `0001`. Higher table
   numbers often mean finer regional depth (Bundesländer/Kreise variants).
 - `find` only understands German terms ("stromerzeugung", not "power
-  generation"). The catalog is bilingual — prefer it for orientation.
+  generation"); umlauts are transliterated for you (ä→ae …). The catalog is
+  bilingual but small — prefer it for orientation; an empty catalog result
+  just means "not curated", go on with `find`.
 - By default, `find` searches tables, statistics, variables and cubes with
   four sequential requests. GENESIS `category=all` can miss full-text hits;
   the CLI queries each category explicitly. Use `--category tables` (or
   `statistics`, `variables`, `cubes`) to make just one request.
 - **Always check `metadata` before a big fetch** — it shows dimensions and
   value counts, so you can predict result size and pick sensible year ranges.
+  Its `updated` field is the date of the table *structure*, not of the data —
+  a 2022 date on a table with 2026 data is normal. Coverage is `time.from/to`.
 
 ## fetch: what you get
 
@@ -71,7 +75,31 @@ Canonical long schema (one row per measure value):
 Semantics you must respect:
 - **`value` null + `flag` set is NOT zero.** Flags: `-` (does not occur),
   `...` (not yet available), `.` (unknown/confidential), `/` (unreliable),
-  `x` (blocked). Never impute 0; report flagged cells as missing with reason.
+  `x` (blocked). Never impute 0 for `...`, `.`, `/`, `x` — report them as
+  missing with reason. `-` means "nothing there": a true 0 for counts and
+  quantities, but in price/index series it often marks periods before the
+  series starts — never plot or average those as 0.
+- **Withheld categories break sums.** When categories are mostly withheld
+  (`.`/`/`/`x`), the summary's `warnings` names them and `withheld` lists
+  them per measure with counts (e.g. raw lignite in power feed-in 43312-0001:
+  103 of 105 months). Sums over that dimension then do NOT reach `_TOTAL` —
+  check `withheld` before summing categories. If you show `_TOTAL − listed`,
+  label it as derived ("withheld: DK, CH").
+- **Hierarchy levels as separate columns.** Some tables put several levels of
+  one classification in one block, e.g. CPI by purpose `61111-0004`: COICOP
+  2/3/4/5-digit levels `CC13A2`…`CC13A5`. Each level is its own column and
+  each row sets exactly ONE of them (the others are null); the summary lists
+  them under `hierarchy_levels`. Pick one level (`filter(pl.col("CC13A5")
+  .is_not_null())`) — never sum or rank across levels.
+- **Some measures are not broken down by every dimension.** E.g. in GHG table
+  `85111-0004` the totals EMS020–EMS028 have no industry; their `WZ08U1` is
+  null (not `_TOTAL`). The summary lists them under `ungrouped_measures` —
+  select those with the measure code, not with a dimension filter.
+- **Region is not always in `region_code`.** Some tables carry places as an
+  ordinary dimension (e.g. `BEORT1` in heating-oil prices `61241-0101`: cities,
+  "Früheres Bundesgebiet", "Deutschland" mixed); `region_code` is then null.
+  Such dimensions are hierarchies — never sum them, and check coverage per
+  series (series in one table can start in different years).
 - Totals carry the sentinel code `_TOTAL` (label "Insgesamt"). **Not every
   dimension has one** — check `df.select("<DIM>", "<DIM>_label").unique()`
   first. If `_TOTAL` exists, filter to it OR exclude it; mixing both
@@ -142,6 +170,14 @@ key; the helper guides you there:
 `--deflator-unit '2020=100'`). Refuses dimensionless targets (index/%/share),
 fails loud on deflator gaps or missing base year. Report results as
 "real, Basisjahr X" (the summary's `real_label`).
+- **The CPI in GENESIS starts in 1991** — there is no consumer deflator for
+  earlier years (old West-German "Lebenshaltung" indices are not in GENESIS).
+  For longer targets use `--allow-partial`: the nominal history stays,
+  `real_value` is null before 1991, and the override is recorded. Say so in
+  the report instead of extrapolating.
+- National-accounts tables (`81000-*`) already contain price-adjusted values
+  (chain indices, e.g. `VGRPB5`) — use those for real output; don't deflate
+  output or value added with the CPI.
 
 **`index`** — adds `index_value` (base year = 100), computed per series
 (region × remaining dimensions), never across groups; sub-annual series are
@@ -164,7 +200,8 @@ a result.
 - Every number you report must come from executed code or a fetch summary —
   never from memory or estimation.
 - Cite provenance: table code, title, retrieved_at (all in the summary and
-  embedded in the Parquet metadata under `destatis_cli_provenance`).
+  embedded in the Parquet metadata under `destatis_cli_provenance`; read it
+  with `json.loads(pl.read_parquet_metadata(path)["destatis_cli_provenance"])`).
 - Show your work: which tables, which join keys, which transformations.
 - Attribution is a license duty (dl-de/by-2-0): include
   "© Statistisches Bundesamt (Destatis)" wherever results are presented.
@@ -177,7 +214,10 @@ a result.
 | 4 | auth | user must register / set `GENESIS_TOKEN` |
 | 5 | limit | max 3 parallel requests — run fetches sequentially, retry |
 | 6 | job_pending | table too big for sync fetch → narrow `--startyear`/`--endyear`, or slice with `--regionalkey`/`--classify`/`--timeslices` (multi-dim Länder tables often allow only 1–2 years per fetch; fetch year-wise and concat) |
-| 1 | api_error "kein Datenquader" | can be TRANSIENT (data being reloaded server-side) even though `metadata` works — retry later, don't conclude the table is gone |
+| 7 | transient | portal hiccup (HTTP 404/5xx, network, timeout, "kein Datenquader"); the CLI already retried. Does NOT mean the table is missing — wait 1–2 min and retry (at most a few times); after a timeout, fetch a smaller slice |
+| 7 | unavailable | the table has no data right now (metadata shows no time range — the portal is revising it; seen lasting hours). Don't retry-loop: tell the user, look for an alternative table, or try much later |
+| 1 | parse_error | the table has a flat-file shape the parser does not know (a CLI bug) — tell the user with the table code (issue tracker in the hint); don't hand-parse around it |
+| 1 | other kinds (`input`, `duplicate_key`, `time_mismatch`, …) | your call needs fixing — read the message and hint |
 
 ## Worked example: heat pumps in permitted new residential buildings by Bundesland (verified)
 

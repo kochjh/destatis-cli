@@ -20,6 +20,16 @@ _FIND_CATEGORIES = {
 }
 
 
+#: Zeitbasis-Variablen — stehen nicht immer auf der Subtitel-Achse
+#: (81000-*, 43331-0001: JAHR mit Values == -1 tauchte sonst als Measure auf).
+_TIME_CODES = frozenset({"JAHR", "STAG"})
+
+
+#: GENESIS' Volltextsuche findet Umlaut-Begriffe nur transliteriert
+#: (live 2026-12-10: „Fernwärme" 0 Treffer, „Fernwaerme" 20).
+_TRANSLITERATION = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss"})
+
+
 def _normalize_items(items: list[dict] | None) -> list[dict]:
     """GENESIS-Objektlisten → [{code, title[, time]}] (Whitespace kollabiert)."""
     normalized = []
@@ -58,10 +68,12 @@ def find_objects(
         "license": LICENSE,
         "copyright": None,
     }
+    if (query := term.translate(_TRANSLITERATION)) != term:
+        result["searched_as"] = query
     categories = _FIND_CATEGORIES if category == "all" else (category,)
     for name in categories:
         payload = client.request_json(
-            "find", "find", term=term, category=name, pagelength=pagelength, language=language
+            "find", "find", term=query, category=name, pagelength=pagelength, language=language
         )
         result[name] = _normalize_items(payload.get(_FIND_CATEGORIES[name]))
         if payload.get("Copyright"):
@@ -126,7 +138,7 @@ def table_metadata(
         values = int(values) if values not in (None, "") else None
         if node.get("Type") == "Statistik":
             statistic = {"code": code, "label": label}
-        elif axis == "subtitle":
+        elif axis == "subtitle" or code in _TIME_CODES:
             # Zeit-Hierarchie erhalten: z. B. JAHR mit darunter HALBJA
             # (halbjährliche Tabellen wie 61243-*)
             time_variables.append({"code": code, "label": label})
@@ -150,6 +162,8 @@ def table_metadata(
             walk(node, axis)
 
     time = obj.get("Time") or {}
+    # Doppelte Zeitvariablen (Subtitel + Spalten) nur einmal führen
+    time_variables = list({v["code"]: v for v in time_variables}.values())
     return {
         "table": obj.get("Code") or name,
         "title": _clean(obj.get("Content")),

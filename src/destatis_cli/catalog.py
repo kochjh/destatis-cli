@@ -10,6 +10,7 @@ was nicht im Katalog steht.
 from __future__ import annotations
 
 import json
+import re
 from importlib.resources import files
 
 from destatis_cli.client import LICENSE, GenesisError
@@ -59,16 +60,26 @@ def catalog_entries(*, topic: str | None = None, search: str | None = None) -> d
             raise UnknownTopicError(f"Unbekanntes Thema {topic!r}. Bekannt: {sorted(known)}")
         tables = [t for t in tables if topic in t["topics"]]
     if search:
-        needle = search.lower()
+        # Jedes Wort muss als Wortanfang vorkommen (irgendwo im Eintrag):
+        # „real wage" findet „Real … wage index", „wage" nicht „Sewage gas".
+        patterns = [re.compile(r"\b" + re.escape(w), re.IGNORECASE) for w in search.split()]
         tables = [
             t for t in tables
-            if any(needle in str(t[k]).lower() for k in ("code", "title", "de", "en"))
+            if all(
+                any(p.search(str(t[k])) for k in ("code", "title", "de", "en")) for p in patterns
+            )
         ]
+    note = "Zeitabdeckung = Stand der Kuratierung; `destatis metadata <code>` liefert die aktuelle Wahrheit."
+    if search and not tables:
+        note = (
+            f"Keine Treffer in der kuratierten Auswahl ({len(data['tables'])} Tabellen). Weiter mit "
+            "`destatis find <deutscher Begriff>` (Volltextsuche über alles)."
+        )
     return {
         "topic": topic,
         "search": search,
         "tables": tables,
         "curated_at": data["_meta"]["curated_at"],
-        "note": "Zeitabdeckung = Stand der Kuratierung; `destatis metadata <code>` liefert die aktuelle Wahrheit.",
+        "note": note,
         "license": LICENSE,
     }

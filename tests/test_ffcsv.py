@@ -252,3 +252,38 @@ def test_unknown_time_code_fails_loud():
     )
     with pytest.raises(FfcsvError, match="time_code"):
         parse_ffcsv(csv.encode())
+
+
+def test_measures_without_a_dimension_get_null_not_total():
+    # 85111-0004: Summen-Measures (EMS020–028) haben keinen WZ08U1-Block —
+    # früher parse_error „3_variable_code sollte konstant sein".
+    parsed = parse_ffcsv(FIXTURES / "tablefile_85111-0004_ungrouped_measures_de.zip")
+    df = parsed.df
+    assert parsed.dimension_codes == ("UMWEM3", "WZ08U1")
+    assert parsed.ungrouped_measures == {"WZ08U1": ["EMS025"]}
+    totals = df.filter(pl.col("measure_code") == "EMS025")
+    assert totals.height == 5
+    assert totals.get_column("WZ08U1").null_count() == 5
+    assert totals.get_column("WZ08U1_label").null_count() == 5
+    by_industry = df.filter(pl.col("measure_code") == "EMS002")
+    assert sorted(by_industry.get_column("WZ08U1").unique().to_list()) == ["WZ08-C", "WZ08-D"]
+    assert by_industry.get_column("UMWEM3").null_count() == 0
+
+
+def test_hierarchy_levels_in_one_block_become_separate_columns():
+    # 61111-0004: COICOP-Ebenen CC13A2…CC13A5 teilen sich einen ffcsv-Block —
+    # früher parse_error. Jede Ebene wird eine Spalte, je Zeile genau eine gesetzt.
+    parsed = parse_ffcsv(FIXTURES / "tablefile_61111-0004_hierarchy_levels_de.zip")
+    df = parsed.df
+    levels = ["CC13A2", "CC13A3", "CC13A4", "CC13A5"]
+    assert parsed.hierarchy_levels == [levels]
+    assert parsed.ungrouped_measures == {}
+    assert set(levels) <= set(parsed.dimension_codes)
+    set_per_row = df.select(pl.sum_horizontal(pl.col(levels).is_not_null().cast(pl.Int8)))
+    assert set_per_row.to_series().to_list() == [1] * df.height
+    bread = df.filter(pl.col("CC13A5") == "CC13-01111")
+    assert bread.height == 1 and bread.get_column("CC13A2").to_list() == [None]
+    assert df.filter(pl.col("CC13A2").is_not_null()).get_column("CC13A2").sort().to_list() == [
+        "CC13-01",
+        "CC13-07",
+    ]

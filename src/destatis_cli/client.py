@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -84,12 +85,39 @@ class JobPendingError(GenesisError):
     kind = "job_pending"
 
 
+class TransientError(GenesisError):
+    """Server-/Netzwerkstörung, die erfahrungsgemäß von selbst verschwindet
+    (live beobachtet: HTTP 404/500 auf existierende Tabellen, ~1 min lang)."""
+
+    exit_code = 7
+    kind = "transient"
+
+
+class UnavailableError(TransientError):
+    """Tabelle hat aktuell gar keine Daten (metadata ohne Zeitraum) — Revision
+    des Datenbestands, live beobachtet über > 1 h (VPI 61111-*, 2026-12-09)."""
+
+    kind = "unavailable"
+
+
+#: GENESIS meldet „nicht gefunden" fachlich (Status 104 bei HTTP 200); ein
+#: HTTP-404/5xx ist eine Störung des Portals, keine Aussage über die Tabelle.
+TRANSIENT_HTTP_STATUS = frozenset({404, 408, 429, 500, 502, 503, 504})
+#: Wartezeiten (s) vor den Wiederholungen transienter Fehler.
+RETRY_DELAYS = (2.0, 8.0, 20.0)
+_TRANSIENT_HINT = (
+    "Vorübergehende Störung des GENESIS-Portals (nach {n} Versuchen) — kein Hinweis darauf, "
+    "dass die Tabelle fehlt. In 1–2 Minuten erneut versuchen."
+)
+
+
 @dataclass
 class GenesisClient:
     base_url: str = DESTATIS_BASE_URL
     username: str = "GAST"
     password: str = "GAST"
     timeout: float = 300.0
+    retry_delays: tuple[float, ...] = RETRY_DELAYS
 
     @classmethod
     def from_env(cls, base_url: str = DESTATIS_BASE_URL) -> "GenesisClient":
@@ -123,19 +151,37 @@ class GenesisClient:
             "username": self.username,
             "password": self.password,
         }
-        try:
-            response = self._http.post(url, headers=headers, data=data)
-        except httpx.HTTPError as exc:
-            raise GenesisError(f"Netzwerkfehler: {exc}") from exc
-        if response.status_code in (401, 403):
-            # Auth-Fehler auch auf Transport-Ebene → Exit-4-Contract (§6.5)
-            raise AuthError(
-                f"HTTP {response.status_code} von {url}",
-                hint="Registrierter Account nötig (kostenlos). Token via GENESIS_TOKEN setzen.",
-            )
-        if response.status_code != 200:
-            raise GenesisError(f"HTTP {response.status_code} von {url}")
-        return response.content
+        attempts = len(self.retry_delays) + 1
+        failure: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                response = self._http.post(url, headers=headers, data=data)
+            except httpx.TimeoutException as exc:
+                # Kein Retry: ein Timeout hat bereits `timeout` Sekunden gekostet.
+                raise TransientError(
+                    f"Zeitüberschreitung nach {self.timeout:.0f} s: {url}",
+                    hint="Abruf verkleinern (--startyear/--endyear, --regionalkey, --classify) "
+                    "oder später erneut versuchen.",
+                ) from exc
+            except httpx.TransportError as exc:
+                failure, message = exc, f"Netzwerkfehler: {exc}"
+            except httpx.HTTPError as exc:
+                raise GenesisError(f"HTTP-Fehler: {exc}") from exc
+            else:
+                if response.status_code in (401, 403):
+                    # Auth-Fehler auch auf Transport-Ebene → Exit-4-Contract (§6.5)
+                    raise AuthError(
+                        f"HTTP {response.status_code} von {url}",
+                        hint="Registrierter Account nötig (kostenlos). Token via GENESIS_TOKEN setzen.",
+                    )
+                if response.status_code == 200:
+                    return response.content
+                if response.status_code not in TRANSIENT_HTTP_STATUS:
+                    raise GenesisError(f"HTTP {response.status_code} von {url}")
+                failure, message = None, f"HTTP {response.status_code} von {url}"
+            if attempt < attempts - 1:
+                time.sleep(self.retry_delays[attempt])
+        raise TransientError(message, hint=_TRANSIENT_HINT.format(n=attempts)) from failure
 
     def request(self, service: str, method: str, **params) -> bytes:
         """POST auf ``{service}/{method}``; liefert Rohbytes (ZIP oder JSON).
@@ -220,7 +266,7 @@ def _raise_for_payload(payload: dict) -> None:
     if code == STATUS_NO_CUBE or "kein Datenquader" in content:
         # Live beobachtet (Code -1): kann TRANSIENT sein (Datenbestand wird
         # API-seitig neu aufgebaut), obwohl die Tabelle laut metadata existiert.
-        raise GenesisError(
+        raise TransientError(
             content,
             hint="Möglicherweise vorübergehend (Datenbestand wird aktualisiert): "
             "Tabellencode via `destatis metadata` prüfen und später erneut versuchen.",

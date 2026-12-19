@@ -947,3 +947,18 @@ def test_cli_filter_bad_format(tmp_path):
 
     res = CliRunner().invoke(app, ["join", "a.parquet", "b.parquet", "--left-filter", "GES"])
     assert res.exit_code == 2  # Usage-Error von Typer
+
+
+def test_index_handles_hierarchy_level_columns_with_nulls(paths):
+    # 61111-0004: je Zeile ist genau eine Ebenen-Spalte gesetzt, die anderen null —
+    # null-Keys dürfen die Basis-Zuordnung nicht verlieren.
+    target, _, out = paths
+    rows = []
+    for year, top, item in ((2020, 100, 100), (2021, 110, 80)):
+        rows.append({"region": "DG", "year": year, "value": top, "L2": "CC13-01", "L5": None})
+        rows.append({"region": "DG", "year": year, "value": item, "L2": None, "L5": "CC13-01111"})
+    write_table(target, rows, dims=("L2", "L5"))
+    res = index_table(target, base_year=2020, out=out)
+    df = pl.read_parquet(out).filter(pl.col("year") == 2021)
+    assert sorted(df.get_column("index_value").to_list()) == pytest.approx([80.0, 110.0])
+    assert res.summary["series"] == 2

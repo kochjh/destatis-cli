@@ -180,3 +180,12 @@ def test_cli_metadata_auth_error_exit_4(patch_client):
     res = CliRunner().invoke(cli.app, ["metadata", "43312-0001"])
     assert res.exit_code == 4
     assert json.loads(res.stderr)["error"]["kind"] == "auth"
+
+
+def test_find_transliterates_umlauts():
+    client = find_client("find_no_results.json")
+    result = find_objects(client, "Fernwärme Größe", category="tables")
+    assert client.requests[0][2]["term"] == "Fernwaerme Groesse"
+    assert result["term"] == "Fernwärme Größe" and result["searched_as"] == "Fernwaerme Groesse"
+    plain = find_client("find_no_results.json")
+    assert "searched_as" not in find_objects(plain, "strom", category="tables")

@@ -66,3 +66,11 @@ def test_cli_catalog():
 
     res = runner.invoke(cli.app, ["catalog", "--topic", "gibtsnicht"])
     assert res.exit_code == 3
+
+
+def test_catalog_search_matches_word_starts_and_all_words():
+    codes = [t["code"] for t in catalog_entries(search="real wage")["tables"]]
+    assert "62361-0010" in codes
+    assert not any("Klärgas" in t["title"] for t in catalog_entries(search="wage")["tables"])
+    empty = catalog_entries(search="beer")
+    assert empty["tables"] == [] and "destatis find" in empty["note"]

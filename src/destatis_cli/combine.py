@@ -572,8 +572,8 @@ def join_tables(
     _check_unique_key(lf, join_key, "left")
     _check_unique_key(rf, join_key, "right")
 
-    unmatched_left = lf.join(rf, on=join_key, how="anti").select(join_key).sort(join_key)
-    unmatched_right = rf.join(lf, on=join_key, how="anti").select(join_key).sort(join_key)
+    unmatched_left = lf.join(rf, on=join_key, how="anti", nulls_equal=True).select(join_key).sort(join_key)
+    unmatched_right = rf.join(lf, on=join_key, how="anti", nulls_equal=True).select(join_key).sort(join_key)
 
     warnings: list[str] = []
     notes: list[str] = []
@@ -617,7 +617,7 @@ def join_tables(
             f"(z. B. {unmatched_right.head(5).to_dicts()}) — sie fehlen im Ergebnis."
         )
 
-    joined = lf.join(rf, on=join_key, how="left").sort(join_key)
+    joined = lf.join(rf, on=join_key, how="left", nulls_equal=True).sort(join_key)
 
     params = {
         "left": str(left_path), "right": str(right_path),
@@ -950,7 +950,7 @@ def index_table(
     base_rows = df.filter(pl.col("year") == base_year)
     year_min, year_max = df.get_column("year").min(), df.get_column("year").max()
 
-    missing_groups = groups.join(base_rows.select(group_cols).unique(), on=group_cols, how="anti")
+    missing_groups = groups.join(base_rows.select(group_cols).unique(), on=group_cols, how="anti", nulls_equal=True)
     if missing_groups.height:
         detail = "alle Reihen" if dummy else f"{missing_groups.height} Reihen, z. B. {missing_groups.head(10).to_dicts()}"
         raise CombineError(
@@ -990,7 +990,7 @@ def index_table(
 
     index_unit = f"{base_year}=100"
     result = (
-        df.join(stats.select(*group_cols, "_base"), on=group_cols, how="left")
+        df.join(stats.select(*group_cols, "_base"), on=group_cols, how="left", nulls_equal=True)
         .with_columns((pl.col("value") / pl.col("_base") * 100).alias("index_value"))
         .drop("_base", *(["_group"] if dummy else []))
         .sort([c for c in ("region_code", *target.dims, "time_start") if c in target.df.columns])
