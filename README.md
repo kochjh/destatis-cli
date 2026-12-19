@@ -23,15 +23,17 @@ Only 10 of 273 items in the consumer price index cost less than in 2020.
 
 ## Install
 
-Requires Python 3.11 or later and [uv](https://docs.astral.sh/uv/getting-started/installation/):
+Requires Python 3.11 or later. With [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
 ```bash
 uv tool install destatis-cli
 destatis --help
 ```
 
-Or run it without installing: `uvx destatis-cli catalog`.
-If `destatis` is not on your `PATH`, run `uv tool update-shell` and restart your shell.
+Or with pip, ideally in a virtual environment: `pip install destatis-cli`.
+To run it without installing, use `uvx destatis-cli catalog`.
+
+If `destatis` is not on your `PATH` after installing with uv, run `uv tool update-shell` and restart your shell.
 Both `destatis` and `destatis-cli` invoke the same CLI.
 
 ## Skill for coding agents
