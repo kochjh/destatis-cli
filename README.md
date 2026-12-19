@@ -13,6 +13,14 @@ adjusting nominal values for inflation or indexing time series.
 > endorsed by the Federal Statistical Office of Germany (Statistisches
 > Bundesamt / Destatis).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kochjh/destatis-cli/main/examples/prices/chart-dark.png">
+  <img alt="Bar chart: change in German consumer prices by item since 2020. TV sets are 27% cheaper, chocolate costs 75% more, all items together 25% more." src="https://raw.githubusercontent.com/kochjh/destatis-cli/main/examples/prices/chart-light.png">
+</picture>
+
+Only 10 of 273 items in the consumer price index cost less than in 2020.
+[Reproduce this chart](https://github.com/kochjh/destatis-cli/tree/main/examples/prices) or see [more examples](#examples).
+
 ## Install
 
 Requires Python 3.11 or later and [uv](https://docs.astral.sh/uv/getting-started/installation/):
@@ -50,7 +58,7 @@ destatis catalog --search population
 destatis catalog --topic preise
 ```
 
-The catalog contains 55 selected tables with German and English descriptions.
+The catalog contains 59 selected tables with German and English descriptions.
 Use GENESIS search for tables outside that selection:
 
 ```bash
@@ -96,6 +104,30 @@ row counts, source information and output paths.
 **Always specify `--startyear` for historical data.** Without it, GENESIS returns
 only the latest time slice; for monthly tables this can include future months
 marked as not yet available.
+
+## Examples
+
+The scripts in [`examples`](https://github.com/kochjh/destatis-cli/tree/main/examples) download the data and draw
+the charts on this page.
+
+**When did wind and solar overtake fossil power?** In 2023, and they have stayed
+ahead every full year since. Destatis withholds lignite in the feed-in table, so the
+script adds it from a second table with `destatis join`.
+[Script](https://github.com/kochjh/destatis-cli/tree/main/examples/wind-solar)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kochjh/destatis-cli/main/examples/wind-solar/chart-dark.png">
+  <img alt="Line chart: monthly electricity from wind and solar and from fossil fuels in Germany since 2018. Wind and solar lead on a 12-month average since late 2023." src="https://raw.githubusercontent.com/kochjh/destatis-cli/main/examples/wind-solar/chart-light.png">
+</picture>
+
+**Who cut greenhouse gas emissions?** Energy supply delivered 43% of the reduction
+between 2000 and 2024. Transport and storage was the only sector shown that emitted more.
+[Script](https://github.com/kochjh/destatis-cli/tree/main/examples/emissions)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kochjh/destatis-cli/main/examples/emissions/chart-dark.png">
+  <img alt="Bar chart: change in German greenhouse gas emissions by sector from 2000 to 2024. Energy supply fell by 127 million tonnes, transport and storage rose by 2 million." src="https://raw.githubusercontent.com/kochjh/destatis-cli/main/examples/emissions/chart-light.png">
+</picture>
 
 ## Commands
 
@@ -195,6 +227,9 @@ Fetched data uses a long schema, with one row per measure value:
   their original marker in `flag`. They are never silently converted to zero.
 - Total attributes with an empty source code use `_TOTAL`. Filter to totals or
   aggregate the appropriate components; mixing both double-counts values.
+- When a table nests several classification levels, each level gets its own column
+  and each row fills only one of them. Pick one level; summing across levels
+  double-counts values.
 - Frequencies are `A` (annual/reporting date), `Q` (quarterly), `M` (monthly)
   and `H` (half-yearly). Reporting dates retain their original date.
 
@@ -220,9 +255,11 @@ command-line help format.
 | `4` | Authentication failure | Check your GENESIS token or credentials |
 | `5` | API concurrency limit | Reduce parallel requests and retry later |
 | `6` | Result requires an asynchronous API job | Narrow the years, regions or attributes |
+| `7` | Temporary portal or network failure (already retried), or the table currently has no data (`unavailable`) | Wait a minute and retry; after a timeout, fetch a smaller slice; for `unavailable`, try much later |
 
 Large asynchronous jobs are not implemented yet. Exit `6` does not create a
-downloadable job; request a smaller slice instead. There is no automatic retry.
+downloadable job; request a smaller slice instead. Temporary portal errors
+(HTTP 404/5xx, connection failures) are retried automatically up to three times.
 
 Some tables have ambiguous flat-file keys. In particular, monthly CPI table
 `61111-0002` includes change rates with indistinguishable keys. Fetching it fails

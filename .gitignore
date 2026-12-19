@@ -227,3 +227,6 @@ docs/DECISIONS.md
 # destatis-cli: gefetchte Daten & regenerierbare Spike-Extrakte
 genesis-data/
 spike/raw/extracted/
+
+# Downloaded example data (recreate with examples/*/reproduce.sh)
+examples/*/data/
