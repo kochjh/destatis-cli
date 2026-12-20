@@ -1,4 +1,4 @@
-"""Tests für den ffcsv-Parser gegen eingefrorene Live-API-Fixtures (Spike 2026-07-06)."""
+"""Tests for the ffcsv parser with recorded API responses."""
 
 from datetime import date
 from pathlib import Path
@@ -50,11 +50,9 @@ def test_canonical_schema_and_dtypes():
 def test_monthly_period_folded_into_time_start():
     df = parse_ffcsv(FIXTURES / "tablefile_43312-0001_monthly_de.zip").df
     starts = set(df.get_column("time_start").to_list())
-    # Fixture: Jan+Feb 2026 plus Marker-Zeilen anderer Monate
     assert date(2026, 1, 1) in starts
     assert date(2026, 2, 1) in starts
     assert all(d.day == 1 for d in starts)
-    # MONAT ist keine Dimension mehr
     assert "MONAT" not in df.columns
 
 
@@ -62,7 +60,7 @@ def test_german_decimal_comma():
     df = parse_ffcsv(FIXTURES / "tablefile_43312-0001_monthly_de.zip").df
     values = df.filter(pl.col("flag").is_null()).get_column("value")
     assert values.null_count() == 0
-    # MW-Leistungswerte haben Nachkommastellen → Kommaparsing hat stattgefunden
+    # MW values have decimals, so the comma was parsed
     mw = df.filter((pl.col("unit") == "MW") & pl.col("flag").is_null()).get_column("value")
     assert any(v != int(v) for v in mw.to_list())
 
@@ -80,7 +78,7 @@ def test_markers_become_null_plus_flag_never_zero():
     df = parse_ffcsv(FIXTURES / "tablefile_43312-0001_monthly_de.zip").df
     flagged = df.filter(pl.col("flag").is_not_null())
     assert set(flagged.get_column("flag").to_list()) <= {"-", "...", ".", "/", "x"}
-    assert flagged.get_column("value").null_count() == flagged.height  # nie 0!
+    assert flagged.get_column("value").null_count() == flagged.height
     unflagged = df.filter(pl.col("flag").is_null())
     assert unflagged.get_column("value").null_count() == 0
 
@@ -100,12 +98,12 @@ def test_halfyear_period_folded_into_time_start():
     assert parsed.freq == "H"
     months = {d.month for d in parsed.df.get_column("time_start").to_list()}
     assert months <= {1, 7}
-    assert "HALBJA" not in parsed.df.columns  # Periode ist keine Dimension mehr
+    assert "HALBJA" not in parsed.df.columns
     assert "HALBJA" not in parsed.dimension_codes
 
 
 def test_zip_language_mismatch_fails_loud():
-    # de-ZIP, aber en angefordert → API hätte still Deutsch geliefert
+    # The API silently returns German for unsupported languages
     with pytest.raises(FfcsvError, match="language"):
         parse_ffcsv(FIXTURES / "tablefile_43312-0001_monthly_de.zip", language="en")
 
@@ -116,7 +114,7 @@ def test_annual():
     assert all(d.month == 1 and d.day == 1 for d in parsed.df.get_column("time_start").to_list())
 
 
-def test_stichtag_keeps_date_and_derives_year():
+def test_reporting_date_keeps_date_and_derives_year():
     parsed = parse_ffcsv(FIXTURES / "12411-0013_stag_de_flat.csv", table_code="12411-0013")
     df = parsed.df
     assert parsed.freq == "A"
@@ -129,7 +127,7 @@ def test_region_normalization():
     df = parsed.df
     assert parsed.region_variable == "DLAND"
     assert set(df.get_column("region_code").to_list()) == {"07", "16"}
-    assert "DLAND" not in df.columns  # Region wandert in region_code, nicht in Dims
+    assert "DLAND" not in df.columns
 
 
 def test_total_rows_get_sentinel_code():
@@ -160,57 +158,51 @@ HDR = (
 
 
 def test_time_label_is_per_row_period_label():
-    # monatlich: "Februar 2026" statt konstantem Achsen-Label "Jahr"
     df = parse_ffcsv(FIXTURES / "tablefile_43312-0001_monthly_de.zip").df
     labels = set(df.get_column("time_label").to_list())
     assert "Jahr" not in labels
     assert "Februar 2026" in labels
-    # jährlich: das Jahr selbst
     annual = parse_ffcsv(FIXTURES / "43531-0002_annual_de_flat.csv", table_code="43531-0002").df
     assert all(lbl.isdigit() for lbl in annual.get_column("time_label").unique().to_list())
-    # Stichtag: das Datum
     stag = parse_ffcsv(FIXTURES / "12411-0013_stag_de_flat.csv", table_code="12411-0013").df
     assert stag.get_column("time_label").unique().to_list() == ["2023-12-31"]
 
 
 def test_label_containing_quotes_parses():
-    # ffcsv ist unquoted — Labels mit `"` dürfen den Parser nicht crashen
     csv = HDR + '999;Test;JAHR;Jahr;2024;DINSG;Deutschland;DG;"Fertiggaragen"-Hersteller;1;MW;X01;Messwert\n'
     df = parse_ffcsv(csv.encode()).df
     assert df.get_column("region_label").to_list() == ['"Fertiggaragen"-Hersteller']
 
 
 def test_unparsable_time_fails_as_ffcsv_error():
-    # z. B. Wirtschaftsjahr "2024/25" — polars-Fehler muss als FfcsvError ankommen (§6.5)
     csv = HDR + "999;Test;JAHR;Jahr;2024/25;DINSG;Deutschland;DG;Deutschland;1;MW;X01;Messwert\n"
-    with pytest.raises(FfcsvError, match="Normalisierung"):
+    with pytest.raises(FfcsvError, match="normalization"):
         parse_ffcsv(csv.encode())
 
 
 def test_ragged_row_fails_as_ffcsv_error():
     csv = HDR + "999;Test;JAHR;Jahr;2024;DINSG;Deutschland;DG;Deutschland;1;MW;X01;Messwert;EXTRA\n"
-    with pytest.raises(FfcsvError, match="nicht lesbar"):
+    with pytest.raises(FfcsvError, match="cannot read the CSV"):
         parse_ffcsv(csv.encode())
 
 
 def test_broken_zip_fails_as_ffcsv_error():
     with pytest.raises(FfcsvError, match="ZIP"):
-        parse_ffcsv(b"PK\x03\x04 kaputt")
+        parse_ffcsv(b"PK\x03\x04 broken")
 
 
 def test_unrecognized_period_variable_fails_loud():
-    # WOCHE ist (noch) nicht registriert → darf NICHT still als freq=A durchgehen
+    # WOCHE (week) is not supported and must not pass as annual data
     csv = (
         HDR
         + "999;Test;JAHR;Jahr;2024;WOCHE;Wochen;WOCHE01;1. Woche;1;MW;X01;Messwert\n"
         + "999;Test;JAHR;Jahr;2024;WOCHE;Wochen;WOCHE02;2. Woche;2;MW;X01;Messwert\n"
     )
-    with pytest.raises(FfcsvError, match="Perioden-Variable"):
+    with pytest.raises(FfcsvError, match="looks like a period"):
         parse_ffcsv(csv.encode())
 
 
 def test_zensus_geo_region_recognized():
-    # GEO*-Familie (Zensus/Regionalstatistik) zählt als Region
     csv = (
         HDR
         + "999;Test;JAHR;Jahr;2024;GEOBL;Bundesländer;01;Schleswig-Holstein;1;Anzahl;X01;Messwert\n"
@@ -222,13 +214,13 @@ def test_zensus_geo_region_recognized():
 
 
 def test_ags_like_dimension_without_region_fails_loud():
-    # AGS-artige Codes ohne erkannte Region → region_code bliebe null → fail loud
+    # Otherwise region_code would silently stay null
     csv = (
         HDR
         + "999;Test;JAHR;Jahr;2024;XREGIO;Gebiete;07000;Rheinland-Pfalz;1;Anzahl;X01;Messwert\n"
         + "999;Test;JAHR;Jahr;2024;XREGIO;Gebiete;16000;Thüringen;2;Anzahl;X01;Messwert\n"
     )
-    with pytest.raises(FfcsvError, match="Regionalschlüssel"):
+    with pytest.raises(FfcsvError, match="looks like regional keys"):
         parse_ffcsv(csv.encode())
 
 
@@ -237,9 +229,9 @@ def test_unknown_marker_fails_loud():
         "statistics_code;statistics_label;time_code;time_label;time;"
         "1_variable_code;1_variable_label;1_variable_attribute_code;1_variable_attribute_label;"
         "value;value_unit;value_variable_code;value_variable_label\n"
-        "999;Test;JAHR;Jahr;2024;DINSG;Deutschland;DG;Deutschland;kaputt;MW;X01;Messwert\n"
+        "999;Test;JAHR;Jahr;2024;DINSG;Deutschland;DG;Deutschland;broken;MW;X01;Messwert\n"
     )
-    with pytest.raises(FfcsvError, match="nicht parsbare"):
+    with pytest.raises(FfcsvError, match="neither a number nor a known symbol"):
         parse_ffcsv(csv.encode())
 
 
@@ -255,8 +247,7 @@ def test_unknown_time_code_fails_loud():
 
 
 def test_measures_without_a_dimension_get_null_not_total():
-    # 85111-0004: Summen-Measures (EMS020–028) haben keinen WZ08U1-Block —
-    # früher parse_error „3_variable_code sollte konstant sein".
+    # 85111-0004: EMS020–028 are totals without the block for WZ08U1
     parsed = parse_ffcsv(FIXTURES / "tablefile_85111-0004_ungrouped_measures_de.zip")
     df = parsed.df
     assert parsed.dimension_codes == ("UMWEM3", "WZ08U1")
@@ -271,8 +262,7 @@ def test_measures_without_a_dimension_get_null_not_total():
 
 
 def test_hierarchy_levels_in_one_block_become_separate_columns():
-    # 61111-0004: COICOP-Ebenen CC13A2…CC13A5 teilen sich einen ffcsv-Block —
-    # früher parse_error. Jede Ebene wird eine Spalte, je Zeile genau eine gesetzt.
+    # 61111-0004: CC13A2…CC13A5 share one ffcsv block
     parsed = parse_ffcsv(FIXTURES / "tablefile_61111-0004_hierarchy_levels_de.zip")
     df = parsed.df
     levels = ["CC13A2", "CC13A3", "CC13A4", "CC13A5"]

@@ -1,3 +1,6 @@
-"""Agent-native CLI for German official statistics (Destatis GENESIS-Online)."""
+"""CLI for German official statistics from Destatis GENESIS-Online."""
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
+
+# Code for total rows; GENESIS leaves their attribute code empty.
+TOTAL_CODE = "_TOTAL"

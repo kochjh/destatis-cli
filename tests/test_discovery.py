@@ -1,4 +1,4 @@
-"""Tests für find/metadata gegen eingefrorene Live-API-Fixtures."""
+"""Tests for find, tables and metadata with recorded API responses."""
 
 import json
 from pathlib import Path
@@ -22,11 +22,11 @@ def test_find_normalizes_hits():
     result = find_objects(client, "stromerzeugung", category="tables", pagelength=10)
     assert client.requests[0][2]["category"] == "tables"
     tables = result["tables"]
-    assert len(tables) == 9  # Fixture enthält 9 Treffer
+    assert len(tables) == 9
     assert tables[0] == {
         "code": "42131-0002",
         "title": "Produktion im Verarbeitenden Gewerbe: Deutschland, Quartale, Güterverzeichnis (9-Steller)",
-    }  # Newlines im Content sind kollabiert
+    }
     assert result["copyright"].startswith("©")
     assert result["license"].startswith("dl-de/by-2-0")
 
@@ -40,7 +40,7 @@ def test_find_empty_result_gives_empty_lists():
 
 
 class CategoryClient(FakeClient):
-    """API-Regression: all ist leer, Einzelkategorien haben Treffer."""
+    """Like the live API: category "all" finds nothing, the single categories do."""
 
     def _post(self, service, method, params):
         self.requests.append((service, method, params))
@@ -83,7 +83,7 @@ def test_find_all_propagates_category_errors():
     class FailingClient(CategoryClient):
         def _post(self, service, method, params):
             if params["category"] == "statistics":
-                raise AuthError("Auth fehlgeschlagen")
+                raise AuthError("auth failed")
             return super()._post(service, method, params)
 
     with pytest.raises(AuthError):
@@ -133,7 +133,7 @@ def test_metadata_normalizes_structure():
     assert result["statistic"]["code"] == "43312"
     assert result["time"]["from"] == "2018"
     assert result["time"]["to"] == "2026"
-    assert [v["code"] for v in result["time"]["variables"]] == ["JAHR"]  # Zeitvariable ≠ Measure
+    assert [v["code"] for v in result["time"]["variables"]] == ["JAHR"]  # not a measure
 
     by_code = {v["code"]: v for v in result["variables"]}
     assert by_code["MONAT"]["axis"] == "columns"

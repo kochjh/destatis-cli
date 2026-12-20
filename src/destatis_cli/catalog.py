@@ -1,10 +1,7 @@
-"""``catalog``: kuratierter Tabellen-Katalog — der Discovery-Layer für den Cold-Start.
+"""Curated selection of tables with German and English descriptions.
 
-Die GENESIS-Volltextsuche (``find``) verlangt deutsche, amtliche Begriffe.
-Der Katalog löst das: handverlesene Tabellen mit Klartext-Beschreibung (DE+EN),
-Themenclustern und Regionalebene. Statische Daten im Paket → funktioniert
-offline und ohne Account. ``find``/``tables`` bleiben der Weg zu allem,
-was nicht im Katalog steht.
+GENESIS search only understands official German terms; the catalog offers an
+offline starting point.
 """
 
 from __future__ import annotations
@@ -17,12 +14,6 @@ from destatis_cli.client import LICENSE, GenesisError
 
 
 class UnknownTopicError(GenesisError):
-    """Unbekanntes ``--topic`` — Exit 3 wie „nicht gefunden" (§6.5-Contract).
-
-    Bewusst typisiert statt ``KeyError``: ein ``KeyError`` aus defektem
-    Katalog-JSON soll als Bug auffliegen, nicht als „Thema unbekannt".
-    """
-
     exit_code = 3
     kind = "unknown_topic"
 
@@ -32,7 +23,6 @@ def _load() -> dict:
 
 
 def catalog_overview() -> dict:
-    """Themen + Zählung — Einstiegspunkt ohne Argumente."""
     data = _load()
     counts: dict[str, int] = {}
     for table in data["tables"]:
@@ -45,23 +35,22 @@ def catalog_overview() -> dict:
         ],
         "total_tables": len(data["tables"]),
         "curated_at": data["_meta"]["curated_at"],
-        "note": "Kuratierte Auswahl (destatis). Alles andere: `destatis find <begriff>` (deutsche Suchbegriffe!) oder `destatis tables '<selection>*'`.",
+        "note": "Curated selection. For everything else use `destatis find <German term>` or `destatis tables '<code>*'`.",
         "license": LICENSE,
     }
 
 
 def catalog_entries(*, topic: str | None = None, search: str | None = None) -> dict:
-    """Katalogeinträge, gefiltert nach Thema und/oder Volltext (code/title/de/en)."""
+    """Filter the catalog by topic and/or search words."""
     data = _load()
     tables = data["tables"]
     if topic:
         known = set(data["topics"])
         if topic not in known:
-            raise UnknownTopicError(f"Unbekanntes Thema {topic!r}. Bekannt: {sorted(known)}")
+            raise UnknownTopicError(f"Unknown topic {topic!r}. Available: {sorted(known)}")
         tables = [t for t in tables if topic in t["topics"]]
     if search:
-        # Jedes Wort muss als Wortanfang vorkommen (irgendwo im Eintrag):
-        # „real wage" findet „Real … wage index", „wage" nicht „Sewage gas".
+        # Match word starts only, so that "wage" does not find "Sewage gas".
         patterns = [re.compile(r"\b" + re.escape(w), re.IGNORECASE) for w in search.split()]
         tables = [
             t for t in tables
@@ -69,11 +58,11 @@ def catalog_entries(*, topic: str | None = None, search: str | None = None) -> d
                 any(p.search(str(t[k])) for k in ("code", "title", "de", "en")) for p in patterns
             )
         ]
-    note = "Zeitabdeckung = Stand der Kuratierung; `destatis metadata <code>` liefert die aktuelle Wahrheit."
+    note = "Time coverage as of the curation date; `destatis metadata <code>` shows the current state."
     if search and not tables:
         note = (
-            f"Keine Treffer in der kuratierten Auswahl ({len(data['tables'])} Tabellen). Weiter mit "
-            "`destatis find <deutscher Begriff>` (Volltextsuche über alles)."
+            f"No match in the curated selection ({len(data['tables'])} tables). Search all tables "
+            "with `destatis find <German term>`."
         )
     return {
         "topic": topic,

@@ -221,12 +221,11 @@ __marimo__/
 .streamlit/secrets.toml
 
 
-# Lokale Planungsunterlagen und API-PDFs
+# Local planning documents and API PDFs
 docs/*.pdf
 docs/DECISIONS.md
-# destatis-cli: gefetchte Daten & regenerierbare Spike-Extrakte
+# Fetched data
 genesis-data/
-spike/raw/extracted/
 
 # Downloaded example data (recreate with examples/*/reproduce.sh)
 examples/*/data/

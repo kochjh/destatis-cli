@@ -1,10 +1,4 @@
-"""Tests für die Combine-Guardrails (M2, DECISIONS §7): join / deflate / index.
-
-Inputs werden synthetisch im kanonischen §6.1-Schema gebaut — so lassen sich
-die Guardrail-Kanten (Coverage, Ebenen, Gebietsstand, Kardinalität, Basisjahr)
-präzise treffen. Ein End-to-End-Test läuft zusätzlich über ein echtes
-fetch-Artefakt aus den ffcsv-Fixtures.
-"""
+"""Tests for join, deflate and index with small synthetic tables."""
 
 import datetime as dt
 import json
@@ -21,10 +15,6 @@ from destatis_cli.combine import (
     index_table,
     join_tables,
 )
-
-# ---------------------------------------------------------------------------
-# Builder für kanonische Inputs
-# ---------------------------------------------------------------------------
 
 _BASE_SCHEMA = {
     "source": pl.String,
@@ -44,7 +34,7 @@ _BASE_SCHEMA = {
 
 
 def make_df(rows: list[dict], dims: tuple[str, ...] = ()) -> pl.DataFrame:
-    """Zeilen im Kurzformat (region, year, value, …) → kanonisches Long-Schema."""
+    """Turn short rows (region, year, value, …) into the layout that fetch writes."""
     records = []
     for r in rows:
         year = r["year"]
@@ -111,11 +101,6 @@ def basic_right(regions=("01", "02"), years=(2020, 2021), measure="BEVSTD", unit
     ]
 
 
-# ---------------------------------------------------------------------------
-# 7.1 join
-# ---------------------------------------------------------------------------
-
-
 def test_join_happy_path(paths):
     l, r, out = paths
     write_table(l, basic_left())
@@ -137,12 +122,10 @@ def test_join_happy_path(paths):
     prov = json.loads(pl.read_parquet_metadata(out)[PROVENANCE_KEY])
     assert prov["operation"] == "join"
     assert prov["coverage"]["matched"] == 4
-    # Provenance der Inputs reist mit (§6.4/§7.4)
     assert prov["inputs"]["left"]["provenance"]["source"] == "test"
 
 
-def test_join_annual_joins_stichtag_on_year(paths):
-    """Jahres- (1.1.) und Stichtagstabelle (31.12.) joinen über `year` (§6.1)."""
+def test_join_matches_year_with_reporting_date(paths):
     l, r, out = paths
     write_table(l, basic_left())
     write_table(
@@ -154,29 +137,28 @@ def test_join_annual_joins_stichtag_on_year(paths):
     )
     res = join_tables(l, r, out=out)
     assert res.summary["rows"] == 4
-    # Zeitspalten kommen von links
+    # Time columns come from the left side
     assert pl.read_parquet(out).get_column("time_start").to_list()[0] == dt.date(2020, 1, 1)
 
 
 def test_join_key_coverage_fails_loud_and_allow_partial(paths):
     l, r, out = paths
     write_table(l, basic_left())
-    write_table(r, basic_right()[:-1])  # Region 02 / 2021 fehlt rechts
+    write_table(r, basic_right()[:-1])  # region 02 / 2021 is missing
 
     with pytest.raises(CombineError) as exc:
         join_tables(l, r, out=out)
     assert kind_of(exc) == "key_coverage"
-    assert "02" in str(exc.value)  # unmatched Keys werden gelistet
+    assert "02" in str(exc.value)
 
     res = join_tables(l, r, out=out, allow_partial=True)
     assert res.summary["unmatched_left"] == 1
     assert res.summary["null_counts"]["BEVSTD"] == 1
     prov = json.loads(pl.read_parquet_metadata(out)[PROVENANCE_KEY])
-    assert any("--allow-partial" in n for n in prov["notes"])  # Override sichtbar (§7.4)
+    assert any("--allow-partial" in n for n in prov["notes"])
 
 
 def test_join_overrides_recorded_even_when_unexercised(paths):
-    """§7.4: gesetzte Overrides stehen in der Provenance, auch ohne Mismatch im Lauf."""
     l, r, out = paths
     write_table(l, basic_left())
     write_table(r, basic_right())
@@ -243,9 +225,9 @@ def test_join_unknown_filter_code_fails(paths):
     write_table(l, [{**row, "GES": "GESM"} for row in basic_left()], dims=("GES",))
     write_table(r, basic_right())
     with pytest.raises(CombineError) as exc:
-        join_tables(l, r, out=out, left_filters={"GES": "QUATSCH"})
+        join_tables(l, r, out=out, left_filters={"GES": "NONSENSE"})
     assert kind_of(exc) == "input"
-    assert "GESM" in str(exc.value)  # verfügbare Codes werden gelistet
+    assert "GESM" in str(exc.value)  # lists the available codes
 
 
 def test_join_agg_sum_folds_dims_and_respects_missing(paths):
@@ -254,7 +236,7 @@ def test_join_agg_sum_folds_dims_and_respects_missing(paths):
     for row in basic_left():
         rows.append({**row, "BAUGB7": "B1"})
         rows.append({**row, "BAUGB7": "B2", "value": 100})
-    # Region 02/2021: beide Ausprägungen nur Marker → Summe muss null bleiben, nie 0
+    # Region 02/2021 has markers only, so its sum must be null, not 0
     for row in rows:
         if row["region"] == "02" and row["year"] == 2021:
             row["value"], row["flag"] = None, "-"
@@ -265,20 +247,18 @@ def test_join_agg_sum_folds_dims_and_respects_missing(paths):
         join_tables(l, r, out=out)
     assert kind_of(exc) == "ambiguous_dimensions"
 
-    res = join_tables(l, r, out=out, left_agg="sum", left_name="permits")
+    join_tables(l, r, out=out, left_agg="sum", left_name="permits")
     df = pl.read_parquet(out)
     assert df.filter((pl.col("region_code") == "01") & (pl.col("year") == 2020)).get_column("permits")[0] == 110.0
     assert df.filter((pl.col("region_code") == "02") & (pl.col("year") == 2021)).get_column("permits")[0] is None
     prov = json.loads(pl.read_parquet_metadata(out)[PROVENANCE_KEY])
     agg = prov["inputs"]["left"]["aggregated"]
     assert agg == {"dims": ["BAUGB7"], "agg": "sum", "rows_in": 8, "missing_values": 2}
-    # vollständige Gruppen: flag null; komplett fehlende: flag "missing"
     flags = {(r["region_code"], r["year"]): r["permits_flag"] for r in df.to_dicts()}
     assert flags[("01", 2020)] is None and flags[("02", 2021)] == "missing"
 
 
 def test_join_agg_sum_marks_partial_sums(paths):
-    """Teilsumme (eine Ausprägung geheim/x) bleibt als flag='partial' erkennbar (§6.2)."""
     l, r, out = paths
     rows = [
         {"region": "01", "year": 2020, "BAUGB7": "B1", "value": 10},
@@ -336,20 +316,20 @@ def test_join_same_measure_code_requires_names(paths):
 
 def test_join_cardinality_guard(paths):
     l, r, out = paths
-    write_table(l, basic_left() + basic_left()[:1])  # doppelte Zeile
+    write_table(l, basic_left() + basic_left()[:1])  # duplicate row
     write_table(r, basic_right())
     with pytest.raises(CombineError) as exc:
         join_tables(l, r, out=out)
     assert kind_of(exc) == "cardinality"
 
 
-def test_join_gebietsstand_warning_on_extra_right_regions(paths):
+def test_join_warns_about_different_regional_keys(paths):
     l, r, out = paths
     write_table(l, basic_left())
     write_table(r, basic_right(regions=("01", "02", "03")))
     res = join_tables(l, r, out=out)
     assert res.summary["unmatched_right"] == 2
-    assert any("Gebietsstand" in w for w in res.summary["warnings"])
+    assert any("boundary changes" in w for w in res.summary["warnings"])
 
 
 def test_join_region_missing_side(paths):
@@ -362,7 +342,6 @@ def test_join_region_missing_side(paths):
 
 
 def test_join_national_time_only(paths):
-    """Beide Seiten ohne Region → reiner Zeit-Join ist erlaubt."""
     l, r, out = paths
     write_table(l, [{**row, "region": None} for row in basic_left(regions=("01",))])
     write_table(r, [{**row, "region": None} for row in basic_right(regions=("01",))])
@@ -380,7 +359,6 @@ def test_join_non_canonical_input(tmp_path):
 
 
 def test_join_on_shared_dimension(paths):
-    """--on hält eine gemeinsame Dimension als Join-Key (region × time × DIM)."""
     l, r, out = paths
     left_rows = [
         {**row, "ENRG": e, "value": row["value"] + i}
@@ -408,14 +386,13 @@ def test_join_on_shared_dimension(paths):
 
 
 def test_join_duplicate_on_rejected(paths):
-    """--on ENRG --on ENRG darf nicht als roher polars-DuplicateError durchschlagen."""
     l, r, out = paths
     write_table(l, [{**row, "ENRG": "E1"} for row in basic_left()], dims=("ENRG",))
     write_table(r, [{**row, "ENRG": "E1"} for row in basic_right()], dims=("ENRG",))
     with pytest.raises(CombineError) as exc:
         join_tables(l, r, on=["ENRG", "ENRG"], out=out)
     assert kind_of(exc) == "input"
-    assert "mehrfach" in str(exc.value)
+    assert "more than once" in str(exc.value)
 
 
 def test_join_on_unknown_dimension(paths):
@@ -429,7 +406,6 @@ def test_join_on_unknown_dimension(paths):
 
 
 def test_join_name_collisions_fail_loud(paths):
-    """Kollisionen mit dem Output-Schema: kein roher polars-Traceback, keine stillen Suffixe."""
     l, r, out = paths
     write_table(l, basic_left())
     write_table(r, basic_right())
@@ -444,7 +420,6 @@ def test_join_name_collisions_fail_loud(paths):
 
 
 def test_combine_outputs_are_not_reaccepted(paths):
-    """deflate/index-Outputs behalten alle Pflichtspalten — dürfen aber nie wieder Input sein."""
     target, deflator, out = paths
     write_table(target, basic_left())
     write_table(deflator, vpi_rows({2020: 100.0, 2021: 110.0}))
@@ -457,11 +432,10 @@ def test_combine_outputs_are_not_reaccepted(paths):
         with pytest.raises(CombineError) as exc:
             op()
         assert kind_of(exc) == "input"
-        assert "Combine-Output" in str(exc.value)
+        assert "combine output" in str(exc.value)
 
 
 def test_foreign_float_column_rejected(paths):
-    """Nicht-String-Zusatzspalten (abgeleitete Werte) sind keine Dimensionen → fail loud."""
     l, r, out = paths
     df = make_df(basic_left()).with_columns(pl.lit(1.5).alias("derived"))
     df.write_parquet(l, metadata={PROVENANCE_KEY: json.dumps({"source": "test"})})
@@ -473,31 +447,25 @@ def test_foreign_float_column_rejected(paths):
 
 
 def test_missing_or_malformed_provenance_rejected(paths):
-    """Fetch-only-Inputs: ohne lesbare Provenance keine Kombination (§6.4/§7.4)."""
     l, r, out = paths
     write_table(r, basic_right())
 
-    make_df(basic_left()).write_parquet(l)  # ganz ohne Provenance-Metadata
+    make_df(basic_left()).write_parquet(l)
     with pytest.raises(CombineError) as exc:
         join_tables(l, r, out=out)
     assert kind_of(exc) == "input"
-    assert "Provenance" in str(exc.value)
+    assert "provenance" in str(exc.value)
 
-    make_df(basic_left()).write_parquet(l, metadata={PROVENANCE_KEY: "{kaputt"})
+    make_df(basic_left()).write_parquet(l, metadata={PROVENANCE_KEY: "{broken"})
     with pytest.raises(CombineError) as exc:
         join_tables(l, r, out=out)
     assert kind_of(exc) == "input"
     assert "JSON" in str(exc.value)
 
-    make_df(basic_left()).write_parquet(l, metadata={PROVENANCE_KEY: json.dumps(["liste"])})
+    make_df(basic_left()).write_parquet(l, metadata={PROVENANCE_KEY: json.dumps(["list"])})
     with pytest.raises(CombineError) as exc:
         join_tables(l, r, out=out)
     assert kind_of(exc) == "input"
-
-
-# ---------------------------------------------------------------------------
-# 7.2 deflate
-# ---------------------------------------------------------------------------
 
 
 def vpi_rows(values: dict[int, float | None], unit="2020=100", region="DG"):
@@ -516,7 +484,7 @@ def test_deflate_happy_path(paths):
     df = pl.read_parquet(out)
     row = df.filter((pl.col("region_code") == "01") & (pl.col("year") == 2021)).row(0, named=True)
     assert row["real_value"] == pytest.approx(11 * 100 / 110)
-    assert res.summary["real_label"] == "GWh (real, Basisjahr 2020)"
+    assert res.summary["real_label"] == "GWh (real, base year 2020)"
     prov = json.loads(pl.read_parquet_metadata(out)[PROVENANCE_KEY])
     derived = prov["derived_columns"]["real_value"]
     assert derived["base_year"] == 2020 and derived["deflator_table"] == "61111-0001"
@@ -558,7 +526,7 @@ def test_deflate_coverage_fails_and_allow_partial(paths):
     assert "2022" in str(exc.value)
 
     res = deflate_table(target, deflator, base_year=2020, out=out, allow_partial=True)
-    assert res.summary["null_counts"]["deflator_missing"] == 2  # 2 Regionen × 2022
+    assert res.summary["null_counts"]["deflator_missing"] == 2  # 2 regions in 2022
     prov = json.loads(pl.read_parquet_metadata(out)[PROVENANCE_KEY])
     assert any("--allow-partial" in n for n in prov["notes"])
 
@@ -579,7 +547,6 @@ def test_deflate_base_year_guards(paths):
 
 @pytest.mark.parametrize("invalid", [0.0, float("nan"), float("inf"), -float("inf")])
 def test_deflate_zero_or_nonfinite_deflator_fails(paths, invalid):
-    """0/NaN/inf im Deflator darf auch mit --allow-partial kein Ergebnis erzeugen."""
     target, deflator, out = paths
     write_table(target, basic_left(years=(2020, 2021)))
     write_table(deflator, vpi_rows({2020: 100.0, 2021: invalid}))
@@ -589,7 +556,7 @@ def test_deflate_zero_or_nonfinite_deflator_fails(paths, invalid):
             deflate_table(target, deflator, base_year=2020, out=out, **kwargs)
         assert kind_of(exc) == "deflator_invalid"
 
-    # 0 außerhalb des Zielzeitraums stört nicht
+    # A 0 outside the target period does not matter
     write_table(target, basic_left(years=(2020, 2021)))
     write_table(deflator, vpi_rows({2019: 0.0, 2020: 100.0, 2021: 110.0}))
     res = deflate_table(target, deflator, base_year=2020, out=out)
@@ -597,14 +564,13 @@ def test_deflate_zero_or_nonfinite_deflator_fails(paths, invalid):
 
 
 def test_deflate_overrides_recorded_even_when_unexercised(paths):
-    """§7.4: --allow-partial reist in die Provenance, auch wenn nichts unmatched war."""
     target, deflator, out = paths
     write_table(target, basic_left(years=(2020, 2021)))
     write_table(deflator, vpi_rows({2020: 100.0, 2021: 110.0}))
     deflate_table(target, deflator, base_year=2020, out=out, allow_partial=True)
     prov = json.loads(pl.read_parquet_metadata(out)[PROVENANCE_KEY])
     assert prov["overrides"] == ["--allow-partial"]
-    assert "notes" not in prov  # nicht griffig geworden — notes bleiben leer
+    assert "notes" not in prov
 
 
 def test_deflate_freq_mismatch(paths):
@@ -629,7 +595,7 @@ def test_deflate_rejects_regional_deflator(paths):
 
 
 def test_deflate_vpi_unit_disambiguation(paths):
-    """PREIS1-Landmine: gleiche Measure mit Unit % und 2020=100 → --deflator-unit."""
+    """The CPI has the measure PREIS1 with the units % and 2020=100."""
     target, deflator, out = paths
     write_table(target, basic_left())
     write_table(
@@ -649,11 +615,10 @@ def test_deflate_warns_on_non_index_deflator(paths):
     write_table(target, basic_left())
     write_table(deflator, vpi_rows({2020: 100.0, 2021: 110.0}, unit="Anzahl"))
     res = deflate_table(target, deflator, base_year=2020, out=out)
-    assert any("Preisindex" in w for w in res.summary["warnings"])
+    assert any("price index" in w for w in res.summary["warnings"])
 
 
 def test_deflate_coverage_ignores_marker_only_periods(paths):
-    """`...`-Zukunftsperioden (value null + flag) erzwingen keinen Coverage-Fail."""
     target, deflator, out = paths
     rows = basic_left(years=(2020, 2021)) + [
         {"region": r, "year": 2022, "value": None, "flag": "...", "measure": "EINSP", "unit": "GWh"}
@@ -661,14 +626,13 @@ def test_deflate_coverage_ignores_marker_only_periods(paths):
     ]
     write_table(target, rows)
     write_table(deflator, vpi_rows({2020: 100.0, 2021: 110.0}))
-    res = deflate_table(target, deflator, base_year=2020, out=out)  # kein Fail, kein --allow-partial
+    res = deflate_table(target, deflator, base_year=2020, out=out)
     assert res.summary["null_counts"]["nominal_missing"] == 2
     assert res.summary["null_counts"]["deflator_missing"] == 0
-    assert "notes" not in res.summary  # kein Override nötig → Provenance bleibt sauber
+    assert "notes" not in res.summary
 
 
 def test_deflate_incomplete_base_year_fails(paths):
-    """Monats-Deflator mit halbem Basisjahr → kein stilles „Jahresmittel" aus 6 Monaten."""
     target, deflator, out = paths
     write_table(target, [{"region": "01", "year": 2021, "month": 1, "value": 100}])
     write_table(
@@ -699,7 +663,7 @@ def test_deflate_zero_base_period_fails_even_outside_target_periods(paths):
 
 
 def test_deflator_ambiguous_hint_names_only_real_flags(paths):
-    """Der Recovery-Hint darf keine nicht existierenden Flags nennen (--deflator-agg)."""
+    """There is no --deflator-agg, so the hint must not suggest it."""
     target, deflator, out = paths
     write_table(target, basic_left())
     write_table(
@@ -718,11 +682,6 @@ def test_deflator_ambiguous_hint_names_only_real_flags(paths):
     assert "agg" not in exc.value.hint
 
 
-# ---------------------------------------------------------------------------
-# 7.3 index
-# ---------------------------------------------------------------------------
-
-
 def test_index_happy_group_consistent(paths):
     target, _, out = paths
     rows = [
@@ -736,7 +695,6 @@ def test_index_happy_group_consistent(paths):
 
     df = pl.read_parquet(out)
     by = {(r["region_code"], r["year"]): r["index_value"] for r in df.to_dicts()}
-    # jede Region auf IHREN Basiswert indexiert, nicht quer (§7.3)
     assert by[("01", 2020)] == 100.0 and by[("01", 2021)] == 150.0
     assert by[("02", 2021)] == 50.0
     assert res.summary["index_unit"] == "2020=100"
@@ -750,7 +708,7 @@ def test_index_base_year_missing_in_one_group(paths):
     rows = [
         {"region": "01", "year": 2020, "value": 50},
         {"region": "01", "year": 2021, "value": 75},
-        {"region": "02", "year": 2021, "value": 100},  # 02 hat kein Basisjahr
+        {"region": "02", "year": 2021, "value": 100},
     ]
     write_table(target, rows)
     with pytest.raises(CombineError) as exc:
@@ -768,7 +726,7 @@ def test_index_base_null_or_zero(paths):
     with pytest.raises(CombineError) as exc:
         index_table(target, base_year=2020, out=out)
     assert kind_of(exc) == "base_year"
-    assert "'region_code': '01'" in str(exc.value)  # betroffene Reihe wird benannt
+    assert "'region_code': '01'" in str(exc.value)
 
     write_table(target, [
         {"region": "01", "year": 2020, "value": 0},
@@ -781,7 +739,6 @@ def test_index_base_null_or_zero(paths):
 
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
 def test_index_nonfinite_base_fails(paths, invalid):
-    """Nicht-finite Basiswerte dürfen keine scheinbar erfolgreiche Indexreihe ergeben."""
     target, _, out = paths
     write_table(target, [
         {"region": "01", "year": 2020, "value": invalid},
@@ -794,7 +751,7 @@ def test_index_nonfinite_base_fails(paths, invalid):
 
 def test_index_monthly_uses_base_year_mean(paths):
     target, _, out = paths
-    # volles Basisjahr (12 Monate, Mittel 100) + ein Folgemonat
+    # Full base year (mean 100) and one more month
     rows = [
         {"region": "01", "year": 2020, "month": m, "value": 90 if m % 2 else 110}
         for m in range(1, 13)
@@ -804,11 +761,10 @@ def test_index_monthly_uses_base_year_mean(paths):
     df = pl.read_parquet(out)
     assert df.filter(pl.col("year") == 2021).get_column("index_value")[0] == 150.0
     assert df.get_column("index_value")[0] == 90.0
-    assert "Jahresmittel" in res.summary["provenance"]["derived_columns"]["index_value"]["base"]
+    assert "mean of the base year" in res.summary["provenance"]["derived_columns"]["index_value"]["base"]
 
 
 def test_index_incomplete_base_year_fails(paths):
-    """Ein „Jahresmittel" aus 2 von 12 Monaten wäre still falsch → fail loud."""
     target, _, out = paths
     write_table(target, [
         {"region": "01", "year": 2020, "month": 1, "value": 90},
@@ -822,11 +778,11 @@ def test_index_incomplete_base_year_fails(paths):
 
 
 def test_index_duplicate_keys_fail(paths):
-    """--keep-duplicates-Artefakte (VPI-Landmine) dürfen nicht in die Basis gemittelt werden."""
+    """Such files come from fetch --keep-duplicates."""
     target, _, out = paths
     rows = [
         {"region": "01", "year": 2020, "value": 50},
-        {"region": "01", "year": 2020, "value": 60},  # identischer voller Key
+        {"region": "01", "year": 2020, "value": 60},
         {"region": "01", "year": 2021, "value": 75},
     ]
     write_table(target, rows)
@@ -862,13 +818,7 @@ def test_index_keeps_dims_as_groups(paths):
     assert res.summary["grouped_by"] == ["region_code", "GES"]
 
 
-# ---------------------------------------------------------------------------
-# End-to-end: echtes fetch-Artefakt → join
-# ---------------------------------------------------------------------------
-
-
 def test_join_on_real_fetch_artifact(tmp_path):
-    """12411-0013-Fixture (STAG, DLAND) über fetch parsen und regional joinen."""
     from destatis_cli.ffcsv import parse_ffcsv
 
     parsed = parse_ffcsv(
@@ -896,11 +846,6 @@ def test_join_on_real_fetch_artifact(tmp_path):
     )
     assert res.summary["coverage_pct"] == 100.0
     assert res.summary["join_key"] == ["region_code", "year"]
-
-
-# ---------------------------------------------------------------------------
-# CLI-Contract (§6.5): Summary auf stdout, Fehler-JSON auf stderr, Exit 1
-# ---------------------------------------------------------------------------
 
 
 def test_cli_join_happy_and_guardrail_error(tmp_path):
@@ -946,12 +891,11 @@ def test_cli_filter_bad_format(tmp_path):
     from destatis_cli.cli import app
 
     res = CliRunner().invoke(app, ["join", "a.parquet", "b.parquet", "--left-filter", "GES"])
-    assert res.exit_code == 2  # Usage-Error von Typer
+    assert res.exit_code == 2
 
 
 def test_index_handles_hierarchy_level_columns_with_nulls(paths):
-    # 61111-0004: je Zeile ist genau eine Ebenen-Spalte gesetzt, die anderen null —
-    # null-Keys dürfen die Basis-Zuordnung nicht verlieren.
+    # As in 61111-0004: each row sets one level column, the others are null
     target, _, out = paths
     rows = []
     for year, top, item in ((2020, 100, 100), (2021, 110, 80)):

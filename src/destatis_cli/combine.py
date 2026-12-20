@@ -1,16 +1,8 @@
-"""Geführte Combine-Helper (M2, docs/DECISIONS.md §7): join / deflate / index.
+"""Guided helpers that combine fetched tables: join, deflate and index.
 
-Architektur-Grundsatz: die drei gefährlichen Operationen — regionaler Join,
-Deflationierung, Indexierung — laufen durch diese Helper und failen laut auf
-die bekannten Fallen (Key-Coverage, AGS-Ebenen, Gebietsstand, Kardinalität,
-Zeitbasis, Unit-Guard, Basisjahr). Freie Analyse bleibt polars/duckdb.
-
-Alle Helper konsumieren die kanonischen Parquet-Artefakte aus ``fetch``
-(§6.1-Schema) und schreiben wieder Parquet mit Provenance in den
-KV-Metadaten. Querschnitt (§7.4): Overrides (``--allow-*``) und Aggregationen
-wandern sichtbar in Provenance + Summary; jede Operation, die Zeilen droppt
-oder nullt, meldet wie viele und warum; abgeleitete Spalten (``real_value``,
-``index_value``) tragen ihre Herkunft in den Parquet-Metadaten mit.
+They read Parquet files written by ``fetch`` and write Parquet with provenance.
+Known pitfalls (missing keys, mixed regional levels, different time bases,
+incomplete base years) raise an error instead of producing wrong numbers.
 """
 
 from __future__ import annotations
@@ -25,7 +17,7 @@ from typing import Literal
 
 import polars as pl
 
-from destatis_cli import __version__
+from destatis_cli import TOTAL_CODE, __version__
 from destatis_cli.client import LICENSE
 from destatis_cli.fetch import (
     DEFAULT_OUTPUT_DIR,
@@ -35,7 +27,6 @@ from destatis_cli.fetch import (
     write_parquet_with_provenance,
 )
 
-#: Kanonisches §6.1-Schema — Pflichtspalten jedes Inputs.
 CANONICAL_COLUMNS = (
     "source",
     "table_code",
@@ -52,26 +43,20 @@ CANONICAL_COLUMNS = (
     "flag",
 )
 
-#: Zeit-Spalten, die als Join-/Gruppen-Kontext mitreisen.
 _TIME_COLUMNS = ("time_start", "freq", "year", "time_label")
 
-#: Units, die eine bereits dimensionslose Größe (Index/Anteil/Prozent)
-#: signalisieren → Deflationierung wird verweigert (§7.2).
+# Units of values that are already relative and must not be deflated.
 _DIMENSIONLESS_UNIT_RE = re.compile(r"%|=|index|prozent|anteil", re.IGNORECASE)
 
-#: AGS-Länge → Ebene (destatis; Regionalstatistik nutzt dieselben Längen).
+# Length of the regional key (AGS) -> official name of the level.
 _AGS_LEVEL_NAMES = {2: "Land", 3: "Regierungsbezirk", 5: "Kreis", 8: "Gemeinde"}
 
-#: Erwartete Periodenzahl pro Jahr je freq — für den Vollständigkeits-Check
-#: der Basisjahres-Mittel (§7.2/§7.3): ein „Jahresmittel" aus 6 Monaten wäre
-#: still falsch.
 _PERIODS_PER_YEAR = {"A": 1, "H": 2, "Q": 4, "M": 12}
 
 
 class CombineError(ValueError):
-    """Guardrail-Verletzung oder unbrauchbarer Input (fail loud, §7)."""
+    """Unusable input or a violated guardrail; ``kind`` tells them apart."""
 
-    #: §6.5: alle Guardrail-Fehler sind Exit 1 — `kind` differenziert maschinenlesbar.
     exit_code = 1
 
     def __init__(self, message: str, *, kind: str = "combine_guardrail", hint: str | None = None):
@@ -88,19 +73,19 @@ class CombineResult:
 
 @dataclass(frozen=True)
 class TableSlice:
-    """Ein auf eine eindeutige Measure-Scheibe reduzierter kanonischer Input."""
+    """One measure of an input table, reduced to the rows to combine."""
 
     path: Path
     df: pl.DataFrame
     freq: str
-    time_key: str  # "year" (freq A, joint auch STAG↔JAHR) oder "time_start"
+    time_key: str  # "year" for annual data (also matches reporting dates), else "time_start"
     table_code: str | None
     measure_code: str
     measure_label: str | None
     unit: str | None
-    dims: tuple[str, ...]  # verbleibende Dimensionsspalten (nur resolve_dims=False)
-    resolved: dict[str, str]  # Dimension → konstante Ausprägung (weggefaltet)
-    aggregated: dict | None  # {"dims": […], "agg": "sum", "rows_in": n, "missing_values": m}
+    dims: tuple[str, ...]  # dimensions still present as columns
+    resolved: dict[str, str]  # dropped dimensions with their only value
+    aggregated: dict | None
     has_region: bool
     region_levels: tuple[str, ...]
     provenance: dict
@@ -112,66 +97,61 @@ def _now() -> str:
 
 def _read_input(path: Path) -> tuple[pl.DataFrame, dict]:
     if not path.is_file():
-        raise CombineError(f"{path}: Datei nicht gefunden", kind="input")
+        raise CombineError(f"{path}: file not found", kind="input")
     if path.suffix != ".parquet":
         raise CombineError(
-            f"{path}: Combine-Helper lesen Parquet",
+            f"{path}: the combine helpers read Parquet",
             kind="input",
-            hint="`destatis fetch` mit --format parquet (Default) nutzen; für andere Formate frei in polars arbeiten.",
+            hint="Use `destatis fetch` with --format parquet (the default); work with other formats directly in polars.",
         )
     try:
         df = pl.read_parquet(path)
         metadata = pl.read_parquet_metadata(path)
     except Exception as exc:
-        raise CombineError(f"{path}: Parquet nicht lesbar: {exc}", kind="input") from exc
+        raise CombineError(f"{path}: cannot read the Parquet file: {exc}", kind="input") from exc
 
     missing = [c for c in CANONICAL_COLUMNS if c not in df.columns]
     if missing:
         raise CombineError(
-            f"{path}: kein kanonisches fetch-Artefakt — Spalten fehlen: {missing}",
+            f"{path}: not a table from `destatis fetch`, missing columns: {missing}",
             kind="input",
-            hint="Inputs müssen dem §6.1-Schema aus `destatis fetch` folgen (Combine-Outputs sind nicht erneut kombinierbar).",
+            hint="Inputs need the column layout that `destatis fetch` writes.",
         )
 
-    # Fetch-only-Inputs (§6.4/§7.4): ohne lesbare Provenance keine Kombination —
-    # sonst entstünden Outputs mit Löchern in der versprochenen Provenance-Kette.
     raw = metadata.get(PROVENANCE_KEY)
     if not raw:
         raise CombineError(
-            f"{path}: keine Provenance in den Parquet-Metadaten — kein `destatis fetch`-Artefakt.",
+            f"{path}: no provenance in the Parquet metadata, so this is not a `destatis fetch` file.",
             kind="input",
-            hint="Combine-Inputs müssen aus `destatis fetch` stammen (Provenance-Kette); "
-            "frei gebaute Tabellen bewusst in polars kombinieren.",
+            hint="Inputs must come from `destatis fetch` so that sources stay traceable; "
+            "combine your own tables in polars.",
         )
     try:
         provenance = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise CombineError(
-            f"{path}: Provenance-Metadaten sind kein gültiges JSON — beschädigtes Artefakt.",
+            f"{path}: the provenance metadata is not valid JSON, the file is damaged.",
             kind="input",
-            hint="Datei mit `destatis fetch` neu erzeugen.",
+            hint="Recreate the file with `destatis fetch`.",
         ) from exc
     if not isinstance(provenance, dict):
         raise CombineError(
-            f"{path}: Provenance-Metadaten haben ein unerwartetes Format — beschädigtes Artefakt.",
+            f"{path}: the provenance metadata has an unexpected format, the file is damaged.",
             kind="input",
-            hint="Datei mit `destatis fetch` neu erzeugen.",
+            hint="Recreate the file with `destatis fetch`.",
         )
-    # Combine-Outputs sind KEINE gültigen Inputs: deflate/index-Outputs behalten
-    # alle Pflichtspalten und rutschten sonst durch — ihre abgeleiteten Spalten
-    # würden als Dimensionen fehlgedeutet (und z. B. via agg still verworfen).
+    # These keep all required columns, but their derived columns would be taken for dimensions.
     if provenance.get("operation") in ("join", "deflate", "index"):
         raise CombineError(
-            f"{path}: ist ein Combine-Output (operation={provenance['operation']!r}) — "
-            "nicht erneut kombinierbar.",
+            f"{path}: this is a combine output (operation={provenance['operation']!r}) and "
+            "cannot be combined again.",
             kind="input",
-            hint="Frische fetch-Artefakte kombinieren; auf Combine-Outputs frei in polars weiterrechnen.",
+            hint="Combine files from `destatis fetch`; continue with combine outputs in polars.",
         )
     return df, provenance
 
 
 def _dimension_columns(df: pl.DataFrame) -> list[str]:
-    """Nicht-kanonische String-Spalten = Dimensionen; alles andere ist verdächtig."""
     fixed = set(CANONICAL_COLUMNS)
     dims = []
     for c in df.columns:
@@ -179,10 +159,10 @@ def _dimension_columns(df: pl.DataFrame) -> list[str]:
             continue
         if df.schema[c] != pl.String:
             raise CombineError(
-                f"Spalte {c!r} ({df.schema[c]}) ist keine Dimensionsspalte — abgeleitete oder "
-                "fremde Spalte im Input (Combine-Output?).",
+                f"Column {c!r} ({df.schema[c]}) is not a dimension; the input contains a derived "
+                "or foreign column (combine output?).",
                 kind="input",
-                hint="Nur kanonische fetch-Artefakte sind kombinierbar; Zusatzspalten vorher in polars droppen.",
+                hint="Only unchanged `destatis fetch` files can be combined; drop extra columns in polars first.",
             )
         dims.append(c)
     return dims
@@ -192,8 +172,8 @@ def _region_levels(codes: list[str]) -> tuple[str, ...]:
     def level(code: str) -> str:
         if code == "DG":
             return "national (DG)"
-        if code == "_TOTAL":
-            return "total (_TOTAL)"
+        if code == TOTAL_CODE:
+            return f"total ({TOTAL_CODE})"
         name = _AGS_LEVEL_NAMES.get(len(code))
         return f"AGS-{len(code)} ({name})" if name else f"AGS-{len(code)}"
 
@@ -211,13 +191,10 @@ def _prepare_side(
     resolve_dims: bool = True,
     keep_dims: tuple[str, ...] = (),
 ) -> TableSlice:
-    """Reduziert einen kanonischen Input auf eine eindeutige Measure-Scheibe.
+    """Reduce an input to one measure with one unit.
 
-    Fail loud bei: unbekannten Filter-Variablen/-Codes, mehrdeutiger Measure
-    oder Unit (bekannter Fall: VPI ``PREIS1`` mit ``%`` und ``2020=100``),
-    gemischter freq und — bei ``resolve_dims=True`` — nicht aufgelösten
-    Dimensionen (außer sie stehen in ``keep_dims`` und werden Join-Keys,
-    oder ``agg`` faltet sie explizit und protokolliert weg).
+    Dimensions with more than one value must be resolved by a filter, ``agg`` or
+    ``keep_dims``, unless ``resolve_dims`` is False.
     """
     df, provenance = _read_input(path)
     prefix = f"--{side}-" if side in ("left", "right", "deflator") else "--"
@@ -226,14 +203,14 @@ def _prepare_side(
     dims = _dimension_columns(df)
     if unknown_keep := [k for k in keep_dims if k not in dims]:
         raise CombineError(
-            f"{side}: --on {unknown_keep} — Dimension(en) nicht vorhanden. Verfügbar: {dims}",
+            f"{side}: --on {unknown_keep}: no such dimension. Available: {dims}",
             kind="input",
         )
     filterable = [*dims, "region_code"]
     for var, codes in filters.items():
         if var not in filterable:
             raise CombineError(
-                f"{side}: Filter-Variable {var!r} nicht filterbar — verfügbar: {filterable}",
+                f"{side}: cannot filter by {var!r}, available: {filterable}",
                 kind="input",
             )
         wanted = [c.strip() for c in codes.split(",") if c.strip()]
@@ -241,54 +218,52 @@ def _prepare_side(
         unknown = sorted(set(wanted) - set(available))
         if unknown:
             raise CombineError(
-                f"{side}: Filter {var}={unknown} — Codes nicht vorhanden. "
-                f"Verfügbar: {sorted(str(a) for a in available)[:20]}",
+                f"{side}: filter {var}={unknown}: no such code. "
+                f"Available: {sorted(str(a) for a in available)[:20]}",
                 kind="input",
             )
         df = df.filter(pl.col(var).is_in(wanted))
     if not df.height:
-        raise CombineError(f"{side}: nach Filtern {filters} keine Zeilen übrig", kind="input")
+        raise CombineError(f"{side}: no rows left after the filters {filters}", kind="input")
 
-    # Measure-Auswahl: Helper arbeiten immer auf genau einer Measure-Scheibe.
     measures = df.select("measure_code", "measure_label", "unit").unique(maintain_order=True)
     codes = measures.get_column("measure_code").unique().to_list()
     if measure is not None:
         if measure not in codes:
             raise CombineError(
-                f"{side}: Measure {measure!r} nicht vorhanden — verfügbar: {measures.to_dicts()}",
+                f"{side}: measure {measure!r} not found, available: {measures.to_dicts()}",
                 kind="input",
             )
         df = df.filter(pl.col("measure_code") == measure)
     elif len(codes) > 1:
         raise CombineError(
-            f"{side}: Tabelle hat {len(codes)} Measures — welche? {measures.to_dicts()}",
+            f"{side}: the table has {len(codes)} measures, choose one: {measures.to_dicts()}",
             kind="input",
-            hint=f"{prefix}measure CODE setzen.",
+            hint=f"Set {prefix}measure CODE.",
         )
 
     units = df.get_column("unit").unique().to_list()
     if unit is not None:
         if unit not in units:
             raise CombineError(
-                f"{side}: Unit {unit!r} nicht vorhanden — verfügbar: {units}", kind="input"
+                f"{side}: unit {unit!r} not found, available: {units}", kind="input"
             )
         df = df.filter(pl.col("unit") == unit)
         units = [unit]
     elif len(units) > 1:
         raise CombineError(
-            f"{side}: Measure {df.get_column('measure_code')[0]!r} hat mehrere Units {units} — "
-            "in ffcsv teils ununterscheidbare Kennzahlen (bekannter Fall: VPI PREIS1).",
+            f"{side}: measure {df.get_column('measure_code')[0]!r} has several units {units}. "
+            "ffcsv cannot always tell such measures apart (known case: CPI PREIS1).",
             kind="input",
-            hint=f"{prefix}unit UNIT setzen (z. B. '2020=100').",
+            hint=f"Set {prefix}unit UNIT (e.g. '2020=100').",
         )
 
-    # Ab hier ist df eine eindeutige Measure-Scheibe.
     measure_code, measure_label = df.select("measure_code", "measure_label").row(0)
 
     freqs = df.get_column("freq").unique().to_list()
     if len(freqs) > 1:
         raise CombineError(
-            f"{side}: gemischte Zeitbasen {freqs} in einer Datei — Input trennen.",
+            f"{side}: mixed time bases {freqs} in one file, split the input.",
             kind="time_mismatch",
         )
     freq = freqs[0]
@@ -300,22 +275,20 @@ def _prepare_side(
     has_region = region_nulls < df.height
     if 0 < region_nulls < df.height:
         raise CombineError(
-            f"{side}: region_code ist nur teilweise befüllt ({region_nulls}/{df.height} null) — "
-            "gemischter/beschädigter Input.",
+            f"{side}: region_code is only partly filled ({region_nulls}/{df.height} null), "
+            "the input is mixed or damaged.",
             kind="input",
         )
     region_levels = (
         _region_levels(df.get_column("region_code").unique().to_list()) if has_region else ()
     )
 
-    # Dimensionen: Konstanten wegfalten (in `resolved` protokolliert); Rest je
-    # nach Modus behalten (deflate/index) oder auflösen/aggregieren (join).
     resolved: dict[str, str] = {}
     ambiguous: list[tuple[str, int, list[str]]] = []
     remaining: list[str] = []
     for dim in dims:
         if dim in keep_dims:
-            remaining.append(dim)  # bleibt als Join-Key erhalten (--on)
+            remaining.append(dim)
             continue
         values = df.get_column(dim).unique().to_list()
         if len(values) == 1:
@@ -329,8 +302,7 @@ def _prepare_side(
     aggregated = None
     if ambiguous and agg == "sum":
         agg_dims = [d for d, _, _ in ambiguous]
-        # Erst den vollen Ausgangsschlüssel prüfen: eine Aggregation würde
-        # Duplikate aus --keep-duplicates sonst zu plausiblen Summen verdichten.
+        # Otherwise duplicates would disappear in plausible sums.
         _check_unique_key(
             df,
             (["region_code"] if has_region else []) + [*remaining, *agg_dims, "time_start"],
@@ -348,8 +320,7 @@ def _prepare_side(
                 pl.col("value").is_not_null().sum().alias("_n"),
                 pl.len().alias("_rows"),
             )
-            # Summe über lauter Marker/null darf nicht 0 werden (§6.2: nie 0 aus
-            # fehlend); Teilsummen bleiben per flag als solche erkennbar.
+            # A sum over missing values only must be null, not 0.
             .with_columns(
                 pl.when(pl.col("_n") > 0).then(pl.col("_sum")).otherwise(None).alias("value"),
                 pl.when(pl.col("_n") == pl.col("_rows"))
@@ -369,17 +340,17 @@ def _prepare_side(
             "missing_values": missing_values,
         }
     elif ambiguous:
-        detail = "; ".join(f"{d} ({n} Ausprägungen, z. B. {vals})" for d, n, vals in ambiguous)
+        detail = "; ".join(f"{d} ({n} values, e.g. {vals})" for d, n, vals in ambiguous)
         if side in ("left", "right"):
             hint = (
-                f"Mit {prefix}filter DIM=CODE auf eine Ausprägung filtern, die Dimension mit "
-                f"--on DIM als Join-Key behalten, oder {prefix}agg sum setzen (summiert über "
-                "die Rest-Dimensionen; nur wenn fachlich sinnvoll)."
+                f"Filter to one value with {prefix}filter DIM=CODE, keep the dimension as a join "
+                f"key with --on DIM, or set {prefix}agg sum (sums over the remaining dimensions; "
+                "only if that makes sense for the data)."
             )
         else:
-            hint = f"Mit {prefix}filter DIM=CODE auf eine Ausprägung filtern."
+            hint = f"Filter to one value with {prefix}filter DIM=CODE."
         raise CombineError(
-            f"{side}: Dimensionen nicht aufgelöst: {detail} — der Join-Key wäre mehrdeutig.",
+            f"{side}: unresolved dimensions: {detail}. The key would be ambiguous.",
             kind="ambiguous_dimensions",
             hint=hint,
         )
@@ -442,15 +413,10 @@ def _check_unique_key(df: pl.DataFrame, key: list[str], side: str) -> None:
     dups = df.filter(pl.struct(key).is_duplicated())
     if dups.height:
         raise CombineError(
-            f"{side}: {dups.height} Zeilen mit identischem Key {key} — 1:1-Erwartung verletzt "
-            f"(z. B. {dups.select(key).head(5).to_dicts()}). Unerwarteter Fan-out wäre ein falscher Join.",
+            f"{side}: {dups.height} rows share the same key {key}, expected one row per key "
+            f"(e.g. {dups.select(key).head(5).to_dicts()}).",
             kind="cardinality",
         )
-
-
-# ---------------------------------------------------------------------------
-# 7.1 Regionaler Join
-# ---------------------------------------------------------------------------
 
 
 def join_tables(
@@ -473,23 +439,17 @@ def join_tables(
     out: Path | None = None,
     preview: int = PREVIEW_ROWS_DEFAULT,
 ) -> CombineResult:
-    """Join zweier kanonischer Tabellen auf region_code + Zeitbasis (§7.1).
+    """Join two tables on region_code and time.
 
-    ``on`` nimmt gemeinsame Dimensionen zusätzlich in den Join-Key (z. B.
-    Erzeugung × Verbrauch je Bundesland UND Energieträger) — sie bleiben als
-    Spalten erhalten statt gefiltert/aggregiert zu werden.
-
-    Guardrails: Zeitbasis-Alignment (freq muss übereinstimmen; freq A joint
-    auf ``year``, damit Jahres- und Stichtagstabellen zusammenfinden),
-    AGS-Ebenen-Check, Key-Coverage mit Liste der unmatched Regionalschlüssel,
-    Gebietsstand-Warnung bei differierenden Schlüsselmengen, 1:1-Kardinalität.
+    ``on`` adds shared dimensions to the join key. Annual data joins on ``year``,
+    so that tables by year and by reporting date match.
     """
     on_dims = tuple(on or ())
     if dupes := sorted({d for d in on_dims if on_dims.count(d) > 1}):
         raise CombineError(
-            f"--on {dupes}: Dimension(en) mehrfach angegeben.",
+            f"--on {dupes}: dimension(s) given more than once.",
             kind="input",
-            hint="Jede Join-Dimension nur einmal mit --on nennen.",
+            hint="Name each join dimension only once with --on.",
         )
     left = _prepare_side(
         left_path, side="left", measure=left_measure, unit=left_unit,
@@ -502,34 +462,33 @@ def join_tables(
 
     if left.freq != right.freq:
         raise CombineError(
-            f"Zeitbasis-Mismatch: left ist {left.freq}, right ist {right.freq} — "
-            "Jahr nicht still gegen Quartal/Monat joinen.",
+            f"Time bases do not match: left is {left.freq}, right is {right.freq}.",
             kind="time_mismatch",
-            hint="Erst auf eine gemeinsame Zeitbasis aggregieren (polars) oder die passende Tabellen-Variante fetchen.",
+            hint="Aggregate to a common time basis first (polars) or fetch the matching table variant.",
         )
     if left.has_region != right.has_region:
         missing = "left" if not left.has_region else "right"
         raise CombineError(
-            f"{missing} hat keine region_code-Spalte — regionaler Join unmöglich.",
+            f"{missing} has no region_code values, a regional join is not possible.",
             kind="region_missing",
-            hint="Nationale Zeitreihe gegen Regionaldaten? Für Deflationierung `destatis deflate` nutzen; sonst bewusst in polars broadcasten.",
+            hint="National series against regional data? Use `destatis deflate` to deflate; otherwise broadcast it in polars.",
         )
     if left.has_region and set(left.region_levels) != set(right.region_levels) and not allow_level_mismatch:
         raise CombineError(
-            f"Regionale Ebenen passen nicht: left {list(left.region_levels)} vs "
-            f"right {list(right.region_levels)} — Join über AGS-Ebenen hinweg wäre falsch.",
+            f"Regional levels do not match: left {list(left.region_levels)} vs "
+            f"right {list(right.region_levels)}.",
             kind="level_mismatch",
-            hint="Passende Tabellen-Variante fetchen (höhere Tabellennummer = feinere Ebene) "
-            "oder bewusst mit --allow-level-mismatch überstimmen (wird protokolliert).",
+            hint="Fetch the matching table variant (higher table number = finer level) "
+            "or override with --allow-level-mismatch (is recorded in the provenance).",
         )
 
     left_name = left_name or left.measure_code
     right_name = right_name or right.measure_code
     if left_name == right_name:
         raise CombineError(
-            f"Beide Wertspalten hießen {left_name!r} (gleicher Measure-Code beidseits).",
+            f"Both value columns would be named {left_name!r} (same measure code on both sides).",
             kind="input",
-            hint="--left-name/--right-name vergeben.",
+            hint="Set --left-name/--right-name.",
         )
 
     time_key = left.time_key
@@ -537,9 +496,6 @@ def join_tables(
     region_cols = ["region_code", "region_label"] if left.has_region else []
     on_label_cols = [c for d in on_dims if (c := f"{d}_label") in left.df.columns]
 
-    # Kollisions-Check der Wertspalten mit dem Output-Schema — sonst gäbe es
-    # einen polars-DuplicateError (roher Traceback) oder still falsch
-    # zugeordnete Spalten (Suffix _right).
     generated = [
         c for n in (left_name, right_name) for c in (n, f"{n}_unit", f"{n}_flag")
     ]
@@ -547,9 +503,9 @@ def join_tables(
     clashes = sorted({c for c in generated if c in reserved or generated.count(c) > 1})
     if clashes:
         raise CombineError(
-            f"Wertspalten-Namen kollidieren mit dem Output-Schema: {clashes}.",
+            f"Names of the value columns clash with the output columns: {clashes}.",
             kind="input",
-            hint="--left-name/--right-name anders wählen.",
+            hint="Choose different names with --left-name/--right-name.",
         )
 
     lf = left.df.select(
@@ -577,29 +533,29 @@ def join_tables(
 
     warnings: list[str] = []
     notes: list[str] = []
-    gebietsstand = False
+    regions_differ = False
     if left.has_region:
         left_regions = set(left.df.get_column("region_code").unique().to_list())
         right_regions = set(right.df.get_column("region_code").unique().to_list())
-        gebietsstand = left_regions != right_regions
-        if gebietsstand:
+        regions_differ = left_regions != right_regions
+        if regions_differ:
             only_left = sorted(left_regions - right_regions)[:10]
             only_right = sorted(right_regions - left_regions)[:10]
             warnings.append(
-                "Gebietsstand-Verdacht: die Regionalschlüssel-Mengen differieren "
-                f"(nur links: {only_left}, nur rechts: {only_right}) — mögliche Kreisreform/"
-                "unterschiedliche Gebietsstände. Harmonisierung ist v2; Ergebnis kritisch prüfen."
+                "The two sides contain different regional keys "
+                f"(only left: {only_left}, only right: {only_right}). Possible cause: boundary changes "
+                "such as district reforms, which are not harmonized. Check the result."
             )
 
     if unmatched_left.height and not allow_partial:
         pct = 100 * (1 - unmatched_left.height / lf.height)
         raise CombineError(
-            f"Key-Coverage verletzt: {unmatched_left.height}/{lf.height} linke Keys ohne Match "
-            f"(Coverage {pct:.1f}%). Unmatched (max. 10): {unmatched_left.head(10).to_dicts()}"
-            + (" — Regionalschlüssel-Mengen differieren (Gebietsstand-Verdacht)." if gebietsstand else ""),
+            f"Incomplete key coverage: {unmatched_left.height}/{lf.height} left keys have no match "
+            f"(coverage {pct:.1f}%). Unmatched (max. 10): {unmatched_left.head(10).to_dicts()}"
+            + (". The regional keys differ, possibly because of boundary changes." if regions_differ else ""),
             kind="key_coverage",
-            hint="Zeiträume/Ebenen der Inputs angleichen — oder --allow-partial: unmatched Keys "
-            "bleiben mit null erhalten und werden in der Provenance vermerkt.",
+            hint="Align the periods and levels of the inputs, or use --allow-partial: unmatched keys "
+            "stay in the result with null and are recorded in the provenance.",
         )
     if unmatched_left.height:
         notes.append(
@@ -613,8 +569,8 @@ def join_tables(
         )
     if unmatched_right.height:
         warnings.append(
-            f"{unmatched_right.height} Keys der rechten Tabelle kommen links nicht vor "
-            f"(z. B. {unmatched_right.head(5).to_dicts()}) — sie fehlen im Ergebnis."
+            f"{unmatched_right.height} keys of the right table do not occur on the left "
+            f"(e.g. {unmatched_right.head(5).to_dicts()}) and are missing from the result."
         )
 
     joined = lf.join(rf, on=join_key, how="left", nulls_equal=True).sort(join_key)
@@ -645,8 +601,7 @@ def join_tables(
         },
         "license": LICENSE,
     }
-    # §7.4: gesetzte Overrides reisen IMMER in der Provenance — auch wenn sie
-    # in diesem Lauf nicht griffen (notes sagen zusätzlich, was tatsächlich passierte).
+    # Record overrides even if they had no effect in this run.
     overrides = [
         flag
         for flag, is_set in (
@@ -690,11 +645,6 @@ def join_tables(
     )
 
 
-# ---------------------------------------------------------------------------
-# 7.2 Deflationierung
-# ---------------------------------------------------------------------------
-
-
 def deflate_table(
     target_path: Path,
     deflator_path: Path,
@@ -710,12 +660,10 @@ def deflate_table(
     out: Path | None = None,
     preview: int = PREVIEW_ROWS_DEFAULT,
 ) -> CombineResult:
-    """Nominale Reihe mit einem Preisindex deflationieren (§7.2).
+    """Convert nominal values to prices of ``base_year`` with a price index.
 
-    ``real_value = value * D(base_year) / D(t)``; D(base_year) ist der
-    Jahresmittelwert des Deflators im Basisjahr. Guardrails: Unit-Check
-    (dimensionslose Ziele verweigern), Deflator-Abdeckung über den vollen
-    Zielzeitraum, Basisjahr-Zwang (Label + Provenance), Zeitbasis-Alignment.
+    ``real_value = value * D(base_year) / D(t)``, where D(base_year) is the mean
+    of the deflator in the base year.
     """
     target = _prepare_side(
         target_path, side="target", measure=measure, unit=unit, filters=filters, resolve_dims=False
@@ -727,29 +675,29 @@ def deflate_table(
 
     if target.unit and _DIMENSIONLESS_UNIT_RE.search(target.unit):
         raise CombineError(
-            f"Ziel-Unit {target.unit!r} ist bereits dimensionslos (Index/Anteil/Prozent) — "
-            "Deflationierung verweigert.",
+            f"Target unit {target.unit!r} is already relative (index, share or percent) and "
+            "cannot be deflated.",
             kind="unit_guard",
-            hint="Nur nominale Größen (EUR, …) deflationieren; Indizes ggf. mit `destatis index` umbasieren.",
+            hint="Deflate nominal values only (EUR, …); rebase indices with `destatis index`.",
         )
     warnings: list[str] = []
     if deflator.unit and "=" not in deflator.unit:
         warnings.append(
-            f"Deflator-Unit {deflator.unit!r} sieht nicht nach einem Preisindex (Basisjahr=100) aus — "
-            "passt der Deflator fachlich (z. B. VPI 61111-0001 für Verbraucherpreise)?"
+            f"Deflator unit {deflator.unit!r} does not look like a price index (base year=100). "
+            "Is this the right deflator (e.g. CPI 61111-0001 for consumer prices)?"
         )
     if target.freq != deflator.freq:
         raise CombineError(
-            f"Zeitbasis-Mismatch: Ziel ist {target.freq}, Deflator ist {deflator.freq}.",
+            f"Time bases do not match: target is {target.freq}, deflator is {deflator.freq}.",
             kind="time_mismatch",
-            hint="Deflator in passender Frequenz fetchen (VPI: 61111-0001 jährlich; monatlich "
-            "61111-0002 via `fetch --keep-duplicates`, dann hier --deflator-unit '2020=100').",
+            hint="Fetch the deflator with the same frequency (CPI: 61111-0001 annual; monthly "
+            "61111-0002 via `fetch --keep-duplicates`, then --deflator-unit '2020=100' here).",
         )
     if deflator.has_region and deflator.df.get_column("region_code").n_unique() > 1:
         raise CombineError(
-            "Deflator enthält mehrere Regionen — erwartet wird EINE (nationale) Indexreihe.",
+            "The deflator contains several regions, expected is ONE (national) index series.",
             kind="input",
-            hint="--deflator-filter region_code=DG (oder die nationale VPI-Tabelle fetchen).",
+            hint="--deflator-filter region_code=DG (or fetch the national CPI table).",
         )
 
     time_key = target.time_key
@@ -764,43 +712,39 @@ def deflate_table(
     year_min, year_max = deflator.df.get_column("year").min(), deflator.df.get_column("year").max()
     if not base_rows.height:
         raise CombineError(
-            f"Basisjahr {base_year} liegt nicht im Deflator ({year_min}–{year_max}).",
+            f"Base year {base_year} is not covered by the deflator ({year_min}–{year_max}).",
             kind="base_year",
-            hint="Deflator mit --startyear weiter zurück fetchen oder anderes Basisjahr wählen.",
+            hint="Fetch the deflator with an earlier --startyear or choose another base year.",
         )
     if base_rows.get_column("value").null_count():
         raise CombineError(
-            f"Basisjahr {base_year}: Deflator enthält fehlende Werte (Marker) — keine Basis bildbar.",
+            f"Base year {base_year}: the deflator has missing values.",
             kind="base_year",
         )
     expected_periods = _PERIODS_PER_YEAR.get(deflator.freq)
     if expected_periods is not None and base_rows.height != expected_periods:
         raise CombineError(
-            f"Basisjahr {base_year}: Deflator hat {base_rows.height} statt {expected_periods} "
-            f"Perioden (freq {deflator.freq}) — die Basis wäre kein echtes Jahresmittel.",
+            f"Base year {base_year}: the deflator has {base_rows.height} instead of {expected_periods} "
+            f"periods (freq {deflator.freq}), the base would not be an annual mean.",
             kind="base_year",
-            hint="Deflator über das volle Basisjahr fetchen oder ein vollständig abgedecktes Basisjahr wählen.",
+            hint="Fetch the deflator for the whole base year or choose a fully covered base year.",
         )
-    # Auch einzelne Basisperioden müssen gültig sein: ein Monatswert 0
-    # verschwindet sonst in einem endlichen, von 0 verschiedenen Jahresmittel.
+    # A single 0 would go unnoticed in the mean.
     if base_rows.filter((pl.col("value") == 0) | ~pl.col("value").is_finite()).height:
         raise CombineError(
-            f"Basisjahr {base_year}: Deflator enthält 0 oder nicht-finite Periodenwerte — keine gültige Basis.",
+            f"Base year {base_year}: the deflator contains 0 or non-finite values.",
             kind="base_year",
         )
     base_value = base_rows.get_column("value").mean()
     if base_value == 0 or not math.isfinite(base_value):
         raise CombineError(
-            f"Basisjahr {base_year}: Deflator-Basiswert ist {base_value} — keine gültige Basis.",
+            f"Base year {base_year}: the deflator base value is {base_value}.",
             kind="base_year",
         )
 
-    # Abdeckung nur für Perioden mit tatsächlichem Nominalwert verlangen —
-    # Marker-Zeilen (z. B. `...`-Zukunftsmonate) bleiben ohnehin null und
-    # dürfen keinen unerfüllbaren Coverage-Fail erzwingen.
+    # Periods without a nominal value (e.g. future months) need no deflator.
     target_times = target.df.filter(pl.col("value").is_not_null()).select(time_key).unique()
-    # 0/NaN/inf im Deflator ist kein Abdeckungs-, sondern ein Datenproblem:
-    # Division ergäbe inf/NaN mit Exit 0 — hart failen, auch mit --allow-partial.
+    # Would give inf/NaN, so this fails even with --allow-partial.
     invalid = deflator.df.filter(
         pl.col("value").is_not_null()
         & ((pl.col("value") == 0) | pl.col("value").is_nan() | pl.col("value").is_infinite())
@@ -808,21 +752,21 @@ def deflate_table(
     invalid_matched = target_times.join(invalid, on=time_key, how="semi").sort(time_key)
     if invalid_matched.height:
         raise CombineError(
-            f"Deflator hat 0 oder nicht-finite Werte in {invalid_matched.height} Ziel-Periode(n) "
-            f"(z. B. {invalid_matched.head(10).get_column(time_key).to_list()}) — "
-            "real_value würde inf/NaN.",
+            f"The deflator is 0 or non-finite in {invalid_matched.height} target period(s) "
+            f"(e.g. {invalid_matched.head(10).get_column(time_key).to_list()}); "
+            "real_value would be inf/NaN.",
             kind="deflator_invalid",
-            hint="Deflator-Daten prüfen (ein Preisindex ist nie 0) — vermutlich falsche Measure/Unit gewählt.",
+            hint="Check the deflator (a price index is never 0), probably the wrong measure or unit.",
         )
     covered = deflator.df.filter(pl.col("value").is_not_null()).select(time_key).unique()
     missing = target_times.join(covered, on=time_key, how="anti").sort(time_key)
     if missing.height and not allow_partial:
         raise CombineError(
-            f"Deflator-Abdeckung verletzt: {missing.height} Ziel-Perioden ohne Deflator-Wert "
-            f"(z. B. {missing.head(10).get_column(time_key).to_list()}; Deflator: {year_min}–{year_max}).",
+            f"Incomplete deflator coverage: {missing.height} target periods have no deflator value "
+            f"(e.g. {missing.head(10).get_column(time_key).to_list()}; deflator: {year_min}–{year_max}).",
             kind="deflator_coverage",
-            hint="Deflator über den vollen Zielzeitraum fetchen — oder --allow-partial: "
-            "real_value bleibt dort null und wird gezählt.",
+            hint="Fetch the deflator for the whole target period, or use --allow-partial: "
+            "real_value stays null there and is counted.",
         )
 
     joined = target.df.join(
@@ -845,7 +789,7 @@ def deflate_table(
             f"computed with --allow-partial: {deflator_missing} rows have no deflator value; real_value is null there"
         )
 
-    real_label = f"{target.unit or ''} (real, Basisjahr {base_year})".strip()
+    real_label = f"{target.unit or ''} (real, base year {base_year})".strip()
     params = {
         "target": str(target_path), "deflator": str(deflator_path), "base_year": base_year,
         "measure": target.measure_code, "unit": target.unit,
@@ -910,11 +854,6 @@ def deflate_table(
     )
 
 
-# ---------------------------------------------------------------------------
-# 7.3 Indexierung
-# ---------------------------------------------------------------------------
-
-
 def index_table(
     target_path: Path,
     *,
@@ -925,12 +864,9 @@ def index_table(
     out: Path | None = None,
     preview: int = PREVIEW_ROWS_DEFAULT,
 ) -> CombineResult:
-    """Reihe(n) auf Basisjahr = 100 indexieren (§7.3).
+    """Index each series (region and remaining dimensions) to base year = 100.
 
-    Gruppen-konsistent: jede Reihe (region_code × verbleibende Dimensionen)
-    wird auf IHREN Basisjahres-Wert indexiert. Bei sub-jährlichen Reihen ist
-    die Basis der Mittelwert des Basisjahres (VPI-Konvention). Fail loud:
-    Basisjahr fehlt in einer Gruppe, Basiswert null/Marker oder 0.
+    For data below annual frequency the base is the mean of the base year, as in the CPI.
     """
     target = _prepare_side(
         target_path, side="target", measure=measure, unit=unit, filters=filters, resolve_dims=False
@@ -942,8 +878,7 @@ def index_table(
         group_cols = ["_group"]
         df = df.with_columns(pl.lit(1).alias("_group"))
 
-    # Kardinalität wie bei join/deflate: Duplikate (z. B. ein --keep-duplicates-
-    # Artefakt der VPI-Veränderungsraten) würden sonst still in die Basis gemittelt.
+    # Otherwise duplicates would be averaged into the base.
     _check_unique_key(df, [*group_cols, "time_start"], "target")
 
     groups = df.select(group_cols).unique()
@@ -952,11 +887,11 @@ def index_table(
 
     missing_groups = groups.join(base_rows.select(group_cols).unique(), on=group_cols, how="anti", nulls_equal=True)
     if missing_groups.height:
-        detail = "alle Reihen" if dummy else f"{missing_groups.height} Reihen, z. B. {missing_groups.head(10).to_dicts()}"
+        detail = "all series" if dummy else f"{missing_groups.height} series, e.g. {missing_groups.head(10).to_dicts()}"
         raise CombineError(
-            f"Basisjahr {base_year} fehlt in der Reihe ({detail}; Daten: {year_min}–{year_max}).",
+            f"Base year {base_year} is missing in the data ({detail}; data: {year_min}–{year_max}).",
             kind="base_year",
-            hint="Zeitraum mit --startyear erweitern oder existierendes Basisjahr wählen.",
+            hint="Extend the period with --startyear or choose an existing base year.",
         )
 
     expected_periods = _PERIODS_PER_YEAR.get(target.freq)
@@ -978,14 +913,12 @@ def index_table(
     )
     if bad.height:
         raise CombineError(
-            f"Basisjahr {base_year}: {bad.height} Reihen mit fehlendem (Marker), 0- oder "
-            f"unvollständigem Basiswert (erwartet {expected_periods} Periode(n) bei freq "
-            f"{target.freq}) — keine Indexierung auf kaputte Basis. Betroffen: "
+            f"Base year {base_year}: {bad.height} series have a missing, zero or incomplete base "
+            f"value (expected {expected_periods} period(s) with freq {target.freq}). Affected: "
             f"{bad.select(*group_cols, '_base', '_nulls', '_count').head(10).to_dicts()}",
             kind="base_year",
-            hint="Anderes, vollständig abgedecktes Basisjahr wählen — oder mit --filter DIM=CODE "
-            "auf die gewünschten Reihen einschränken (--filter ist eine Include-Liste; "
-            "zum Ausschließen einzelner Reihen vorab in polars filtern).",
+            hint="Choose another, fully covered base year, or select the series you need with "
+            "--filter DIM=CODE (it includes codes; to exclude single series, filter in polars first).",
         )
 
     index_unit = f"{base_year}=100"
@@ -1009,7 +942,7 @@ def index_table(
                 "unit": index_unit,
                 "base_year": base_year,
                 "grouped_by": [] if dummy else group_cols,
-                "base": "Jahresmittel des Basisjahres" if target.freq != "A" else "Wert des Basisjahres",
+                "base": "mean of the base year" if target.freq != "A" else "value of the base year",
             }
         },
         "inputs": {"target": _input_record(target, filters)},

@@ -1,17 +1,17 @@
 {
   "_meta": {
-    "description": "Kuratierter Tabellen-Katalog (destatis GENESIS-Online). Codes und Zeitabdeckung live verifiziert am 2026-07-06. Abdeckung ist eine Momentaufnahme — metadata/tables liefern die aktuelle Wahrheit.",
+    "description": "Curated table catalog (Destatis GENESIS-Online). Codes and time coverage checked against the live API on 2026-07-06; use metadata/tables for the current coverage.",
     "curated_at": "2026-07-06",
     "portal": "destatis"
   },
   "topics": {
-    "energie": "Stromerzeugung, Gas, Energieträger, Energieverwendung der Industrie",
-    "klima-umwelt": "Treibhausgase, Luftemissionen, Umweltökonomie (UGR)",
-    "preise": "Verbraucherpreise (VPI/Deflator), Energiepreise, Erzeugerpreise, Mieten",
-    "bevoelkerung": "Bevölkerungsstand und -struktur (Bund/Länder/Kreise)",
-    "wirtschaft": "BIP/VGR, Produktion, Produktivität, Investitionen",
-    "bauen-wohnen": "Baugenehmigungen/-fertigstellungen inkl. Heizenergie",
-    "verkehr": "Güterverkehr"
+    "energie": "Electricity generation, gas, energy sources, industrial energy use",
+    "klima-umwelt": "Greenhouse gases, air emissions, environmental-economic accounts",
+    "preise": "Consumer prices (CPI/deflator), energy prices, producer prices, rents",
+    "bevoelkerung": "Population and its structure (national/state/district)",
+    "wirtschaft": "GDP/national accounts, production, productivity, investment",
+    "bauen-wohnen": "Building permits and completions incl. heating energy",
+    "verkehr": "Freight transport"
   },
   "tables": [
     {"code": "43312-0001", "topics": ["energie"], "title": "Stromeinspeisende Anlagen, Nettonennleistung, Stromeinspeisung: Deutschland, Monate, Energieträger", "de": "Monatliche Stromeinspeisung ins Netz nach Energieträger (Wind, Solar, Kohle, …) inkl. Anlagenzahl und Nennleistung — die EE-Ausbau-Zeitreihe", "en": "Monthly electricity fed into the grid by energy source (wind, solar, coal, …) incl. plant count and capacity — the renewables build-out series", "region": "DE", "freq": "M", "time": "2018–"},

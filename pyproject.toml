@@ -24,7 +24,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-    # >=1.30: write_parquet(metadata=...) und read_parquet_metadata gibt es erst ab 1.30
+    # write_parquet(metadata=...) and read_parquet_metadata need 1.30
     "polars>=1.30",
     "typer>=0.16",
     "httpx>=0.27",

@@ -1,5 +1,3 @@
-"""Tests für den kuratierten Katalog: Datenqualität + Filterlogik."""
-
 import json
 import re
 
@@ -14,14 +12,14 @@ TABLE_CODE = re.compile(r"^\d{5}-\d{4}$")
 def test_catalog_data_quality():
     data = _load()
     codes = [t["code"] for t in data["tables"]]
-    assert len(codes) == len(set(codes)), "Doppelte Tabellencodes im Katalog"
+    assert len(codes) == len(set(codes)), "duplicate table codes in the catalog"
     known_topics = set(data["topics"])
     for t in data["tables"]:
-        assert TABLE_CODE.match(t["code"]), f"Ungültiger Code: {t['code']}"
-        assert set(t["topics"]) <= known_topics, f"Unbekanntes Thema in {t['code']}"
-        assert t["de"] and t["en"], f"Beschreibung fehlt: {t['code']}"
-        assert t["region"] in ("DE", "BL", "KRS"), f"Unbekannte Regionalebene: {t['code']}"
-        assert t["freq"] in ("A", "Q", "M", "H"), f"Unbekannte Frequenz: {t['code']}"
+        assert TABLE_CODE.match(t["code"]), f"invalid code: {t['code']}"
+        assert set(t["topics"]) <= known_topics, f"unknown topic in {t['code']}"
+        assert t["de"] and t["en"], f"missing description: {t['code']}"
+        assert t["region"] in ("DE", "BL", "KRS"), f"unknown regional level: {t['code']}"
+        assert t["freq"] in ("A", "Q", "M", "H"), f"unknown frequency: {t['code']}"
 
 
 def test_overview_counts():
@@ -49,7 +47,7 @@ def test_search_and_topic_combined():
 
 def test_unknown_topic_raises():
     with pytest.raises(UnknownTopicError):
-        catalog_entries(topic="quatsch")
+        catalog_entries(topic="nonsense")
 
 
 def test_cli_catalog():
@@ -64,7 +62,7 @@ def test_cli_catalog():
     assert res.exit_code == 0
     assert json.loads(res.stdout)["tables"]
 
-    res = runner.invoke(cli.app, ["catalog", "--topic", "gibtsnicht"])
+    res = runner.invoke(cli.app, ["catalog", "--topic", "nonsense"])
     assert res.exit_code == 3
 
 

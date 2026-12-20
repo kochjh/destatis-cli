@@ -1,8 +1,4 @@
-"""Gemeinsame Test-Fakes.
-
-FakeClient ersetzt nur den HTTP-Transport (``_post``) — Envelope-Validierung
-und Fehler-Mapping des echten Clients laufen in den Tests mit.
-"""
+"""Shared test fakes."""
 
 from __future__ import annotations
 
@@ -12,7 +8,10 @@ from destatis_cli.client import GenesisClient
 
 
 class FakeClient(GenesisClient):
-    """Antwortet aus ``responses[(service, method)]``; Exceptions werden geworfen."""
+    """Answers from ``responses`` and raises the exceptions in it.
+
+    Only the HTTP transport is replaced; error mapping of the real client still runs.
+    """
 
     def __init__(self, responses: dict[tuple[str, str], bytes | Exception] | None = None):
         super().__init__(base_url="fake://genesis")
@@ -29,7 +28,7 @@ class FakeClient(GenesisClient):
 
 @pytest.fixture
 def patch_client(monkeypatch):
-    """CLI-Tests: ``GenesisClient.from_env`` liefert den übergebenen Fake."""
+    """Make ``GenesisClient.from_env`` return the given fake."""
 
     def _patch(client: GenesisClient) -> GenesisClient:
         from destatis_cli import cli

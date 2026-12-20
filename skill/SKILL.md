@@ -145,7 +145,7 @@ provenance chain (inputs' provenance travels along) in the file metadata.
 Helper inputs must be `fetch` artifacts; combine outputs are final — continue
 in polars, they are rejected as helper inputs.
 
-**`join`** — joins on `region_code` + time (`year` for annual/Stichtag,
+**`join`** — joins on `region_code` + time (`year` for annual/reporting date,
 `time_start` otherwise). Each side must reduce to ONE unambiguous value per
 key; the helper guides you there:
 - multiple measures → `--left-measure CODE`; a measure with several units
@@ -161,7 +161,7 @@ key; the helper guides you there:
   `--left-name/--right-name`.
 - Fails loud on: freq mismatch, AGS-level mismatch (2=Land, 5=Kreis,
   8=Gemeinde), unmatched left keys (lists them), duplicate keys. Warns on
-  differing region-code sets (Gebietsstand / district-reform suspicion).
+  differing region-code sets (possible boundary changes, e.g. district reforms).
   Overrides `--allow-partial` / `--allow-level-mismatch` are possible but land
   visibly in provenance — use only deliberately, and say so in your report.
 
@@ -169,7 +169,7 @@ key; the helper guides you there:
 `61111-0001` (annual) or `61111-0002` (monthly; needs
 `--deflator-unit '2020=100'`). Refuses dimensionless targets (index/%/share),
 fails loud on deflator gaps or missing base year. Report results as
-"real, Basisjahr X" (the summary's `real_label`).
+"real, base year X" (the summary's `real_label`).
 - **The CPI in GENESIS starts in 1991** — there is no consumer deflator for
   earlier years (old West-German "Lebenshaltung" indices are not in GENESIS).
   For longer targets use `--allow-partial`: the nominal history stays,
@@ -245,7 +245,7 @@ for dim in ["BAUGB7", "ENRVW1", "ENRAT1"]:
 ```
 
 ```bash
-# 2. Guided join (annual permits ↔ Stichtag population joins on `year`):
+# 2. Guided join (annual permits ↔ reporting-date population joins on `year`):
 destatis join permits.parquet pop.parquet \
   --left-filter 'BAUGB7=GBD-W' --left-filter 'ENRVW1=ENR-HZG-PRM' \
   --left-filter 'ENRAT1=ENR-GEOTH,ENR-UMWTH' \

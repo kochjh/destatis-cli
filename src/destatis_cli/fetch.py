@@ -1,13 +1,4 @@
-"""``fetch``: Tabelle abrufen → Datei auf Disk + kompakter Summary (§6-Contract).
-
-Zwei Konsumenten: die Datei (vollständig, für Combine-Code) und der
-stdout-Summary (kompakt, für den Agent-Kontext). Kein Caching: es wird immer
-live geholt und überschrieben; der deterministische Default-Pfad dient der
-Reproduzierbarkeit.
-
-polars/ffcsv werden erst beim Abruf importiert, damit ``--help``/``catalog``
-nicht den polars-Import bezahlen.
-"""
+"""Download a table, write it to a file and summarize it (``fetch``)."""
 
 from __future__ import annotations
 
@@ -20,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from destatis_cli import __version__
+from destatis_cli import TOTAL_CODE, __version__
 from destatis_cli.client import (
     LICENSE,
     GenesisClient,
@@ -46,39 +37,31 @@ class OutputFormat(str, Enum):
 DEFAULT_OUTPUT_DIR = Path("genesis-data")
 PREVIEW_ROWS_DEFAULT = 8
 
-#: Parquet-KV-Metadata-Schlüssel der Provenance (§6.4) — auch combine.py
-#: liest/schreibt darüber; nie unabgestimmt umbenennen (alte Dateien!).
+# Parquet metadata key. Existing files depend on it, do not rename.
 PROVENANCE_KEY = "destatis_cli_provenance"
 
 
 def params_digest(params: dict) -> str:
-    """Deterministischer 8-Hex-Hash für Default-Dateinamen (§6.6)."""
     return hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest()[:8]
 
 
 def write_parquet_with_provenance(df: pl.DataFrame, path: Path, provenance: dict) -> None:
-    """Parquet + Provenance als KV-Metadata (klebt an der Datei, übersteht Kopien)."""
     df.write_parquet(path, metadata={PROVENANCE_KEY: json.dumps(provenance, default=str)})
 
 
-TOTAL_CODE = "_TOTAL"  # == ffcsv.TOTAL_CODE; hier dupliziert, um polars nicht beim Import zu laden
-
-
 def validate_slices(classify: dict[str, str], regionalkey: str | None) -> None:
-    """Clientseitige Slice-Prüfung. ``_TOTAL`` ist der synthetische Gesamt-Code
-    des Parsers (leerer Quell-Code), kein API-Schlüssel: die API ignoriert ihn
-    still und liefert alle Ausprägungen (Backlog IND-01)."""
+    """Check the selections before sending them: the API silently ignores unknown
+    keys, including our own ``_TOTAL``, and returns everything."""
     if len(classify) > 5:
-        raise ValueError("classify: höchstens 5 Merkmals-Slices (API: classifyingvariable1..5)")
+        raise ValueError("classify: at most 5 selections are possible")
     selections = [(f"--classify {var}", keys) for var, keys in classify.items()]
     if regionalkey:
         selections.append(("--regionalkey", regionalkey))
     for option, keys in selections:
         if TOTAL_CODE in _split_keys(keys):
             raise ValueError(
-                f"{option}: {TOTAL_CODE} ist der CLI-interne Gesamt-Code und kein API-Schlüssel "
-                "(die API würde ihn ignorieren und alle Ausprägungen liefern). Ohne diese "
-                f"Auswahl abrufen und lokal auf {TOTAL_CODE} filtern, z. B. mit "
+                f"{option}: {TOTAL_CODE} is the CLI's own code for totals, not an API key. Fetch "
+                f"without this selection and filter to {TOTAL_CODE} locally, e.g. with "
                 f"--left-filter/--filter VAR={TOTAL_CODE}."
             )
 
@@ -88,22 +71,19 @@ def _split_keys(keys: str) -> list[str]:
 
 
 def _classify_scope_warnings(df: pl.DataFrame, classify: dict[str, str]) -> list[str]:
-    """Angeforderte vs. tatsächlich gelieferte Ausprägungen vergleichen: die API
-    ignoriert unbekannte Variablen/Schlüssel still, der Abruf sähe sonst wie ein
-    erfüllter Filter aus."""
+    """Compare the requested with the returned attributes (the API may ignore a selection)."""
     warnings = []
     for var, keys in sorted(classify.items()):
         patterns = _split_keys(keys)
         if var not in df.columns:
             warnings.append(
-                f"--classify {var}={keys}: Merkmal {var} kommt im Ergebnis nicht vor — "
-                "Auswahl wurde nicht angewendet oder das Merkmal gehört nicht zur Tabelle "
-                "(Codes via `destatis metadata` prüfen)."
+                f"--classify {var}={keys}: {var} does not appear in the result. The selection was "
+                "not applied or the variable does not belong to this table "
+                "(check the codes with `destatis metadata`)."
             )
             continue
         returned = df.get_column(var).unique().drop_nulls().to_list()
-        # Die API liefert zur Auswahl stets die Gesamtzeile mit (live beobachtet,
-        # 43531-0001) — das ist kein Filterfehler; _TOTAL-Regeln gelten wie sonst.
+        # The API always returns the total row as well.
         unexpected = sorted(
             code for code in returned
             if code != TOTAL_CODE and not any(fnmatch.fnmatchcase(code, pattern) for pattern in patterns)
@@ -111,33 +91,27 @@ def _classify_scope_warnings(df: pl.DataFrame, classify: dict[str, str]) -> list
         if unexpected:
             shown = ", ".join(unexpected[:10]) + (" …" if len(unexpected) > 10 else "")
             warnings.append(
-                f"--classify {var}={keys}: Ergebnis enthält {len(unexpected)} nicht angeforderte "
-                f"Ausprägung(en) ({shown}) — die Auswahl wurde nicht wie angefordert angewendet. "
-                f"Vor dem Weiterrechnen lokal auf die gewünschten {var}-Codes filtern."
+                f"--classify {var}={keys}: the result contains {len(unexpected)} attribute(s) that "
+                f"were not requested ({shown}). Filter to the {var} codes you need before "
+                "doing any calculations."
             )
     return warnings
 
 
-#: Marker für geheim gehaltene/unbekannte Werte — anders als "-" (nichts
-#: vorhanden, = 0) und "..." (folgt später) fehlt hier echte Information.
+# Values that exist but are unknown or secret, unlike "-" (nothing) and "..." (not yet published).
 WITHHELD_FLAGS = (".", "/", "x")
-
-
-#: Ab diesem Anteil geheim gehaltener Perioden wird eine Ausprägung gemeldet.
+# Share of withheld periods from which an attribute is reported.
 WITHHELD_SHARE_WARN = 0.25
 
 
 def _withheld_categories(df: pl.DataFrame, dims: list[str]) -> list[dict]:
-    """Ausprägung × Measure, deren Werte überwiegend geheim gehalten/unbekannt
-    sind: Summen über die Dimension ergeben dann nicht die Gesamtzeile — im
-    Summary sonst nur als anonymer null_count sichtbar (live: Rohbraunkohle in
-    43312-0001 fast durchgehend „.", die größte fossile Quelle)."""
+    """Find attributes with many withheld values; sums over them miss real amounts."""
     import polars as pl
 
     records: list[dict] = []
     for dim in dims:
         if df.get_column(dim).drop_nulls().n_unique() < 2:
-            continue  # nichts, worüber summiert würde
+            continue
         stats = (
             df.filter(pl.col(dim).is_not_null() & (pl.col("flag").fill_null("") != "..."))
             .group_by(dim, "measure_code")
@@ -161,10 +135,10 @@ def _withheld_warnings(records: list[dict]) -> list[str]:
         codes = list(dict.fromkeys(r["code"] for r in records if r["dimension"] == dim))
         shown = ", ".join(codes[:12]) + (f" … (+{len(codes) - 12})" if len(codes) > 12 else "")
         warnings.append(
-            f"{dim}: {len(codes)} Ausprägung(en) überwiegend geheim gehalten/unbekannt "
-            f"(flags {', '.join(WITHHELD_FLAGS)}): {shown} — Summen über {dim} sind dort "
-            f"unvollständig und ergeben nicht {TOTAL_CODE}; die Lücke ist ein echter Wert, "
-            "nicht 0. Details je Measure: summary.withheld."
+            f"{dim}: {len(codes)} attribute(s) with many withheld or unknown values "
+            f"(flags {', '.join(WITHHELD_FLAGS)}): {shown}. Sums over {dim} are incomplete there "
+            f"and do not add up to {TOTAL_CODE}; a missing value is not 0. "
+            "Details per measure: summary.withheld."
         )
     return warnings
 
@@ -193,18 +167,14 @@ def fetch_table(
     on_duplicate: Literal["error", "keep"] = "error",
     source_name: str = "destatis",
 ) -> FetchResult:
-    """Slicing (``regionalvariable``/``regionalkey``, ``classify`` als
-    {Variable: Schlüssel}, ``timeslices``) wird 1:1 an ``data/tablefile``
-    durchgereicht und reist über ``query`` in Pfad-Hash und Provenance mit.
-    """
     from destatis_cli.ffcsv import parse_ffcsv
 
     output_format = OutputFormat(output_format)
     classify = classify or {}
     validate_slices(classify, regionalkey)
     if regionalkey and not regionalvariable:
-        raise ValueError("regionalkey erfordert regionalvariable")
-    # Slots deterministisch (alphabetisch) vergeben → stabiler Pfad-Hash
+        raise ValueError("regionalkey needs regionalvariable")
+    # Sorted, so that the order of the options does not change the default path.
     classify_params = {}
     for i, var in enumerate(sorted(classify), 1):
         classify_params[f"classifyingvariable{i}"] = var
@@ -226,11 +196,11 @@ def fetch_table(
     except TransientError as exc:
         if "Datenquader" in str(exc) and _has_no_time_coverage(client, name, area, language):
             raise UnavailableError(
-                f"{name}: aktuell keine Daten abrufbar — metadata zeigt keinen Zeitraum "
+                f"{name}: no data available at the moment, metadata shows no time coverage "
                 f"(API: {str(exc).splitlines()[-1]})",
-                hint="Datenbestand wird überarbeitet; beobachtet über mehr als eine Stunde. Nicht im "
-                "Minutentakt wiederholen: Nutzer informieren, später erneut versuchen oder eine "
-                "Alternativtabelle suchen (catalog/find/tables).",
+                hint="The data is probably being revised, which can take more than an hour. Do not "
+                "retry every minute: tell the user, try again later or look for an alternative "
+                "table (catalog/find/tables).",
             ) from exc
         raise
     parsed = parse_ffcsv(
@@ -249,8 +219,6 @@ def fetch_table(
         "title": title,
         "query": {k: v for k, v in query.items() if v is not None},
         "retrieved_at": retrieved_at,
-        # API-„Stand" der Tabelle (DECISIONS §6.4) — Feld ist laut Doku nicht
-        # immer verlässlich gepflegt, daher der ehrliche Name metadata_updated.
         "metadata_updated": updated,
         "license": LICENSE,
         "copyright": copyright_,
@@ -299,8 +267,7 @@ def _has_no_time_coverage(client: GenesisClient, name: str, area: str, language:
         payload = client.request_json("metadata", "table", name=name, area=area, language=language)
     except GenesisError:
         return False
-    # Nur ein explizit leerer Zeitraum zählt (live während der VPI-Revision:
-    # From/To = ""); fehlt der Block, ist das keine Aussage.
+    # Only an explicitly empty range counts; a missing block says nothing.
     time = (payload.get("Object") or {}).get("Time")
     return isinstance(time, dict) and "From" in time and not (time.get("From") or time.get("To"))
 
@@ -308,7 +275,7 @@ def _has_no_time_coverage(client: GenesisClient, name: str, area: str, language:
 def _table_info(
     client: GenesisClient, name: str, area: str, language: str, *, fallback: str
 ) -> tuple[str, str | None, str | None]:
-    """Titel, Copyright + „Stand" (Updated) aus ``metadata/table``; tolerant bei Fehlern."""
+    """Return title, copyright and update date; metadata errors are not fatal."""
     try:
         payload = client.request_json("metadata", "table", name=name, area=area, language=language)
     except GenesisError:
@@ -330,7 +297,7 @@ def _write(df: pl.DataFrame, path: Path, output_format: OutputFormat, provenance
         df.write_csv(path)
     elif output_format is OutputFormat.ndjson:
         df.write_ndjson(path)
-    else:  # OutputFormat.json — write_json: UTF-8, streamend, Dates als ISO-Strings
+    else:
         df.write_json(path)
 
 
@@ -388,6 +355,6 @@ def _build_summary(
         summary["ungrouped_measures"] = parsed.ungrouped_measures
     if parsed.hierarchy_levels:
         summary["hierarchy_levels"] = parsed.hierarchy_levels
-    if preview > 0:  # negatives head() hieße „alles außer den letzten n" — nie gewollt
+    if preview > 0:
         summary["preview"] = json.loads(df.head(preview).write_json())
     return summary

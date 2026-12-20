@@ -1,5 +1,3 @@
-"""Tests für fetch: Output-Contract (§6.3), Provenance, Pfade, Exit-Codes (§6.5)."""
-
 import json
 from pathlib import Path
 
@@ -73,7 +71,6 @@ def test_summary_region_dimension_has_human_label(result):
     _, res = result
     region_dim = res.summary["dimensions"][0]
     assert region_dim["code"] == "region_code"
-    # menschenlesbares Variablen-Label, nicht der rohe Code "DINSG"
     assert region_dim["label"] == "Deutschland insgesamt"
 
 
@@ -84,8 +81,7 @@ def test_provenance_travels_in_summary_and_parquet(result):
     assert prov["base_url"] == "fake://genesis"
     assert prov["tool"].startswith("destatis-cli ")
     assert prov["copyright"] == "© Statistisches Bundesamt (Destatis), 2026"
-    assert prov["metadata_updated"] == "28.12.2022 17:05:14h"  # API-„Stand" (§6.4)
-    # Parquet-KV-Metadata: klebt an der Datei
+    assert prov["metadata_updated"] == "28.12.2022 17:05:14h"
     metadata = pl.read_parquet_metadata(res.output_file)
     stored = json.loads(metadata["destatis_cli_provenance"])
     assert stored == prov
@@ -103,15 +99,15 @@ def test_json_format_is_utf8(tmp_path):
         make_client(), "43312-0001", out=tmp_path / "out.json", output_format=OutputFormat.json
     )
     raw = res.output_file.read_bytes()
-    rows = json.loads(raw.decode("utf-8"))  # muss UTF-8 sein, nicht Locale-abhängig
+    rows = json.loads(raw.decode("utf-8"))
     assert len(rows) == res.summary["rows"]
-    assert any("ä" in (r.get("ENRG07_label") or "") for r in rows)  # Umlaute intakt
+    assert any("ä" in (r.get("ENRG07_label") or "") for r in rows)
 
 
 def test_metadata_failure_falls_back_to_statistics_label(tmp_path):
     client = make_client({("metadata", "table"): NotFoundError("kein Objekt")})
     res = fetch_table(client, "43312-0001", out=tmp_path / "o.parquet")
-    assert res.summary["title"]  # Fallback auf statistics_label
+    assert res.summary["title"]  # falls back to statistics_label
 
 
 def test_default_path_deterministic_and_param_sensitive():
@@ -128,8 +124,8 @@ def test_default_path_deterministic_and_param_sensitive():
 def test_error_payload_mapping():
     with pytest.raises(AuthError):
         _raise_for_payload({"Code": 15, "Content": "nicht berechtigt", "Type": "ERROR"})
-    # Code 22 = Server hat ungültige Parameter still angepasst → fail loud
-    with pytest.raises(GenesisError, match="angepasst"):
+    # Code 22: the server changed invalid parameters
+    with pytest.raises(GenesisError, match="changed invalid parameters"):
         _raise_for_payload(
             {"Status": {"Code": 22, "Content": "erfolgreich (Mindestens ein Parameter enthält ungültige Werte. Er wurde angepasst…: bereich)", "Type": "Warnung"}}
         )
@@ -141,7 +137,6 @@ def test_error_payload_mapping():
 
 
 def test_flat_parallel_limit_maps_to_limit_error():
-    # Limit-Fehler auch im flachen Format (wie Auth-Code 15) → Exit-5-Semantik
     with pytest.raises(LimitError):
         _raise_for_payload(
             {"Code": 99, "Content": "Maximale Anzahl paralleler Requests erreicht", "Type": "ERROR"}
@@ -149,16 +144,15 @@ def test_flat_parallel_limit_maps_to_limit_error():
 
 
 def test_no_cube_code_minus_one_is_transient_hint():
-    # FINDINGS §9a: Code -1 = transienter Datenbestand-Rebuild — Hint auch ohne
-    # deutschen Message-Text (language=en)
+    # Recognized by its code, because the text depends on the language
     with pytest.raises(GenesisError) as exc:
         _raise_for_payload({"Status": {"Code": -1, "Content": "no data cube found", "Type": "Information"}})
-    assert exc.value.hint and "vorübergehend" in exc.value.hint
+    assert exc.value.hint and "temporary" in exc.value.hint
 
 
 def test_unmapped_code_typed_information_fails_loud():
-    # Type ist unzuverlässig — unbekannte Codes dürfen NICHT als Erfolg durchrutschen
-    with pytest.raises(GenesisError, match="API-Status 77"):
+    # Type is unreliable: unknown codes must not pass as success
+    with pytest.raises(GenesisError, match="API status 77"):
         _raise_for_payload({"Status": {"Code": 77, "Content": "irgendwas", "Type": "Information"}})
 
 
@@ -189,14 +183,13 @@ def test_cli_exit_codes(patch_client, tmp_path):
     for error, expected in cases:
         client = make_client({("data", "tablefile"): error})
         res = _run_cli_with(patch_client, tmp_path, client)
-        assert res.exit_code == expected, f"{error!r} → {res.exit_code}, erwartet {expected}"
+        assert res.exit_code == expected, f"{error!r} → {res.exit_code}, expected {expected}"
         err = json.loads(res.stderr)
         assert err["error"]["kind"]
 
 
 def test_cli_parse_error_is_json_not_traceback(patch_client, tmp_path):
-    # Kaputtes ZIP/CSV → parse_error-JSON auf stderr, kein Python-Traceback (§6.5)
-    broken = b"PK\x03\x04 kaputt"
+    broken = b"PK\x03\x04 broken"
     client = make_client({("data", "tablefile"): broken})
     res = _run_cli_with(patch_client, tmp_path, client)
     assert res.exit_code == 1
@@ -213,7 +206,7 @@ def test_http_401_maps_to_auth_error():
     client.__dict__["_http"] = httpx.Client(
         transport=httpx.MockTransport(lambda req: httpx.Response(401, text="Unauthorized"))
     )
-    with pytest.raises(AuthError):  # Exit-4-Contract auch auf Transport-Ebene
+    with pytest.raises(AuthError):
         client.request("data", "tablefile", name="43312-0001")
 
 
@@ -241,16 +234,16 @@ def test_from_env_reads_dotenv(tmp_path, monkeypatch):
     for var in ("GENESIS_TOKEN", "GENESIS_USERNAME", "GENESIS_PASSWORD"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text('# Kommentar\nexport GENESIS_TOKEN="tok-aus-dotenv"\n')
-    assert GenesisClient.from_env().username == "tok-aus-dotenv"
-    # echte Umgebungsvariablen haben Vorrang vor .env
-    monkeypatch.setenv("GENESIS_TOKEN", "tok-aus-env")
-    assert GenesisClient.from_env().username == "tok-aus-env"
+    (tmp_path / ".env").write_text('# comment\nexport GENESIS_TOKEN="token-from-dotenv"\n')
+    assert GenesisClient.from_env().username == "token-from-dotenv"
+    # Real environment variables win over .env
+    monkeypatch.setenv("GENESIS_TOKEN", "token-from-env")
+    assert GenesisClient.from_env().username == "token-from-env"
 
 
 def test_negative_preview_never_dumps_table(tmp_path):
     res = fetch_table(make_client(), "43312-0001", out=tmp_path / "o.parquet", preview=-1)
-    assert "preview" not in res.summary  # head(-1) hieße „fast alles" → stdout-Contract
+    assert "preview" not in res.summary  # head(-1) would be almost everything
 
 
 def test_cli_rejects_negative_preview(patch_client, tmp_path):
@@ -260,7 +253,7 @@ def test_cli_rejects_negative_preview(patch_client, tmp_path):
     res = CliRunner().invoke(
         cli.app, ["fetch", "43312-0001", "--out", str(tmp_path / "x.parquet"), "--preview", "-1"]
     )
-    assert res.exit_code == 2  # Typer-Usage-Fehler (min=0)
+    assert res.exit_code == 2
 
 
 def test_cli_no_preview_flag(patch_client, tmp_path):
@@ -293,7 +286,7 @@ def test_slicing_params_passed_hashed_and_in_provenance(tmp_path):
     assert params["classifyingkey1"] == "ENR-SOLAR"
     assert params["timeslices"] == 4
     assert res.summary["provenance"]["query"]["classifyingkey1"] == "ENR-SOLAR"
-    # Slicing ändert den deterministischen Default-Pfad
+    # Selections change the default path
     q_plain = {"name": "43312-0001", "language": "de"}
     q_sliced = {**q_plain, "regionalkey": "07,16"}
     assert _default_path("destatis", "43312-0001", q_plain, OutputFormat.parquet) != _default_path(
@@ -304,7 +297,7 @@ def test_slicing_params_passed_hashed_and_in_provenance(tmp_path):
 def test_slicing_validation():
     with pytest.raises(ValueError, match="regionalvariable"):
         fetch_table(make_client(), "43312-0001", regionalkey="07")
-    with pytest.raises(ValueError, match="höchstens 5"):
+    with pytest.raises(ValueError, match="at most 5"):
         fetch_table(
             make_client(), "43312-0001", classify={f"VAR{i}": "K" for i in range(6)}
         )
@@ -325,16 +318,16 @@ def test_cli_classify_parsing(patch_client, tmp_path):
     assert params["classifyingkey1"] == "ENR-SOLAR,ENR-WIND"
     assert params["classifyingvariable2"] == "GES"
 
-    for bad in (["--classify", "kaputt"], ["--classify", "A=1", "--classify", "A=2"],
+    for bad in (["--classify", "broken"], ["--classify", "A=1", "--classify", "A=2"],
                 ["--regionalkey", "07"]):
         res = CliRunner().invoke(
             cli.app, ["fetch", "43312-0001", "--out", str(tmp_path / "y.parquet"), *bad]
         )
-        assert res.exit_code == 2, f"{bad} → {res.exit_code}, erwartet Usage-Fehler"
+        assert res.exit_code == 2, f"{bad} → {res.exit_code}, expected a usage error"
 
 
 def test_total_sentinel_rejected_in_slices():
-    # IND-01: _TOTAL ist CLI-intern; die API ignoriert ihn still und liefert alles
+    # The API silently ignores our own _TOTAL and returns everything
     with pytest.raises(ValueError, match="_TOTAL"):
         fetch_table(make_client(), "43312-0001", classify={"ENRG07": "_TOTAL"})
     with pytest.raises(ValueError, match="_TOTAL"):
@@ -356,13 +349,12 @@ def test_cli_total_sentinel_is_usage_error(patch_client, tmp_path):
 
 
 def test_unapplied_classify_selection_warns(tmp_path):
-    # Fake-Client filtert nicht → liefert alle Energieträger wie eine API, die
-    # die Auswahl ignoriert hat; das darf nicht wie ein erfüllter Filter aussehen.
+    # The fake does not filter, like an API that ignored the selection
     res = fetch_table(
         make_client(), "43312-0001", out=tmp_path / "o.parquet", classify={"ENRG07": "ENR-SOLAR"}
     )
     warnings = [w for w in res.summary["warnings"] if w.startswith("--classify")]
-    assert len(warnings) == 1 and "ENRG07" in warnings[0] and "nicht angeforderte" in warnings[0]
+    assert len(warnings) == 1 and "ENRG07" in warnings[0] and "were not requested" in warnings[0]
     assert warnings[0] in res.summary["provenance"]["notes"]
 
 
@@ -374,7 +366,7 @@ def test_applied_or_wildcard_classify_selection_has_no_warning(tmp_path):
     df = pl.DataFrame({"ENRG07": ["ENR-SOLAR", "ENR-WIND"]})
     assert _classify_scope_warnings(df, {"ENRG07": "ENR-SOLAR, ENR-WIND"}) == []
     assert _classify_scope_warnings(df, {"ENRG07": "ENR-S*,ENR-WIND"}) == []
-    # Gesamtzeile kommt von der API immer mit → keine Warnung
+    # The API always returns the total row as well
     with_total = pl.DataFrame({"ENRG07": ["ENR-SOLAR", "_TOTAL"]})
     assert _classify_scope_warnings(with_total, {"ENRG07": "ENR-SOLAR"}) == []
 
@@ -420,9 +412,9 @@ def test_persistent_portal_errors_become_transient_exit_7():
 
     with pytest.raises(TransientError) as exc_info:
         _client_with(handler).request("metadata", "table", name="x")
-    assert len(calls) == 3  # 1 + 2 Wiederholungen
+    assert len(calls) == 3  # 1 + 2 retries
     assert exc_info.value.exit_code == 7
-    assert "kein Hinweis darauf, dass die Tabelle fehlt" in exc_info.value.hint
+    assert "does not mean that the table is missing" in exc_info.value.hint
 
 
 def test_other_http_status_is_not_retried():
@@ -494,7 +486,7 @@ def test_mostly_withheld_categories_are_warned_with_counts():
             "measure_code": ["M"] * 15,
         }
     )
-    # "..." (folgt später) zählt nicht mit; GAS 1/10 geheim → unter der Schwelle
+    # "..." does not count; GAS with 1 of 10 is below the threshold
     assert _withheld_categories(df, ["SRC"]) == [
         {"dimension": "SRC", "code": "LIGNITE", "measure": "M", "withheld": 3, "rows": 4}
     ]

@@ -1,16 +1,9 @@
-"""``find`` und ``metadata``: Discovery-Schicht (finden → verstehen → abrufen).
-
-Beide Kommandos normalisieren die GENESIS-Payloads in kompakte, agent-lesbare
-JSON-Strukturen: Codes zuerst, Labels whitespace-bereinigt, keine verschachtelten
-Envelope-Details. ``find`` funktioniert auch ohne Account (GAST), ``metadata``
-braucht Registrierung.
-"""
+"""Search tables and describe their structure (``find``, ``tables``, ``metadata``)."""
 
 from __future__ import annotations
 
 from destatis_cli.client import LICENSE, GenesisClient, GenesisError
 from destatis_cli.client import clean_text as _clean
-
 
 _FIND_CATEGORIES = {
     "tables": "Tables",
@@ -19,19 +12,14 @@ _FIND_CATEGORIES = {
     "cubes": "Cubes",
 }
 
-
-#: Zeitbasis-Variablen — stehen nicht immer auf der Subtitel-Achse
-#: (81000-*, 43331-0001: JAHR mit Values == -1 tauchte sonst als Measure auf).
+# Time variables are not always on the subtitle axis, e.g. in 81000-*.
 _TIME_CODES = frozenset({"JAHR", "STAG"})
 
-
-#: GENESIS' Volltextsuche findet Umlaut-Begriffe nur transliteriert
-#: (live 2026-12-10: „Fernwärme" 0 Treffer, „Fernwaerme" 20).
+# GENESIS search finds terms with umlauts only in transliterated form.
 _TRANSLITERATION = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss"})
 
 
 def _normalize_items(items: list[dict] | None) -> list[dict]:
-    """GENESIS-Objektlisten → [{code, title[, time]}] (Whitespace kollabiert)."""
     normalized = []
     for item in items or []:
         entry = {"code": item.get("Code"), "title": _clean(item.get("Content"))}
@@ -49,17 +37,15 @@ def find_objects(
     pagelength: int = 20,
     language: str = "de",
 ) -> dict:
-    """``find/find`` normalisiert: {tables, statistics, variables, cubes}.
+    """Search GENESIS objects by term.
 
-    ``all`` fragt die vier Kategorien sequenziell ab: GENESIS liefert bei
-    ``category=all`` für Klartext teils keine Treffer, obwohl die einzelnen
-    Kategorien Treffer haben (live verifiziert 2026-10-17). Keine parallelen
-    Requests: das Portal begrenzt die Parallelität pro Account.
+    ``all`` queries the categories one by one: the API's own ``category=all``
+    misses hits, and parallel requests are limited per account.
     """
     if category != "all" and category not in _FIND_CATEGORIES:
         raise GenesisError(
-            f"Unbekannte Suchkategorie {category!r}.",
-            hint=f"Erlaubt: all, {', '.join(_FIND_CATEGORIES)}.",
+            f"Unknown search category {category!r}.",
+            hint=f"Allowed: all, {', '.join(_FIND_CATEGORIES)}.",
         )
 
     result = {
@@ -89,11 +75,7 @@ def list_tables(
     pagelength: int = 50,
     language: str = "de",
 ) -> dict:
-    """``catalogue/tables`` normalisiert: Tabellen zu einem Selektionsmuster.
-
-    ``selection`` unterstützt ``*``-Wildcards; ``43312*`` listet damit auch
-    alle Tabellen einer Statistik (ersetzt ``tables2statistic``).
-    """
+    """List tables whose code matches ``selection`` (``*`` as wildcard)."""
     payload = client.request_json(
         "catalogue", "tables",
         selection=selection, area=area, pagelength=pagelength, language=language,
@@ -114,11 +96,9 @@ def table_metadata(
     language: str = "de",
     raw: bool = False,
 ) -> dict:
-    """``metadata/table`` normalisiert: Variablen (mit Achse + Wertezahl) und Measures.
+    """Describe a table's variables, measures and time coverage.
 
-    Heuristiken (live verifiziert): Wert-Merkmale tragen ``Values == -1``
-    (keine Ausprägungen, sondern Kennzahlen); die Zeitvariable (JAHR/STAG)
-    steht auf der ``Subtitel``-Achse und ist kein Measure.
+    The API marks measures with ``Values == -1``.
     """
     payload = client.request_json("metadata", "table", name=name, area=area, language=language)
     obj = payload.get("Object") or {}
@@ -139,8 +119,6 @@ def table_metadata(
         if node.get("Type") == "Statistik":
             statistic = {"code": code, "label": label}
         elif axis == "subtitle" or code in _TIME_CODES:
-            # Zeit-Hierarchie erhalten: z. B. JAHR mit darunter HALBJA
-            # (halbjährliche Tabellen wie 61243-*)
             time_variables.append({"code": code, "label": label})
         elif values == -1:
             measures.append({"code": code, "label": label})
@@ -162,7 +140,6 @@ def table_metadata(
             walk(node, axis)
 
     time = obj.get("Time") or {}
-    # Doppelte Zeitvariablen (Subtitel + Spalten) nur einmal führen
     time_variables = list({v["code"]: v for v in time_variables}.values())
     return {
         "table": obj.get("Code") or name,
